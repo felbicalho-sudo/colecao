@@ -1,0 +1,672 @@
+# Sistema de gerenciamento de coleção de discos de vinil
+
+import json
+import os
+import re
+import sqlite3
+from datetime import datetime
+from io import BytesIO
+from typing import Any
+
+import requests
+import streamlit as st
+from google import genai
+from google.genai import types
+from PIL import Image
+
+DB_PATH = os.getenv("VINIL_DB_PATH", "vinil_colecao.db")
+
+st.set_page_config(
+    page_title="Acervo de Vinil",
+    page_icon="💿",
+    layout="wide",
+)
+
+
+# ---------------------------------------------------------------------------
+# Banco de dados (SQLite)
+# ---------------------------------------------------------------------------
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                artist TEXT NOT NULL,
+                title TEXT NOT NULL,
+                normalized_key TEXT NOT NULL,
+                year INTEGER,
+                label TEXT,
+                catalog_number TEXT,
+                barcode TEXT,
+                price_paid REAL DEFAULT 0.0,
+                cover_url TEXT,
+                tracklist_json TEXT DEFAULT '[]',
+                spotify_album_id TEXT,
+                status TEXT DEFAULT 'confirmed',
+                confidence TEXT DEFAULT 'medium',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_norm_key ON records (normalized_key)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_barcode ON records (barcode)"
+        )
+
+
+def normalize_text(value: str) -> str:
+    value = (value or "").lower().strip()
+    value = re.sub(r"[^a-z0-9\s]", " ", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value
+
+
+def build_record_key(artist: str, title: str, catalog_number: str = "") -> str:
+    base = f"{normalize_text(artist)}::{normalize_text(title)}"
+    cat = normalize_text(catalog_number)
+    return f"{base}::{cat}" if cat else base
+
+
+def find_duplicates(
+    artist: str,
+    title: str,
+    barcode: str = "",
+    catalog_number: str = "",
+) -> list[dict[str, Any]]:
+    norm_key = build_record_key(artist, title, catalog_number)
+    artist_title_key = f"{normalize_text(artist)}::{normalize_text(title)}"
+    clean_barcode = re.sub(r"\D", "", barcode or "")
+
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, artist, title, year, label, catalog_number, barcode, price_paid, status, normalized_key
+            FROM records
+            WHERE status = 'confirmed'
+            """
+        ).fetchall()
+
+    matches: list[dict[str, Any]] = []
+    for r in rows:
+        r_key = r["normalized_key"] or ""
+        r_at = "::".join(r_key.split("::")[:2])
+        r_bar = re.sub(r"\D", "", r["barcode"] or "")
+
+        same_barcode = bool(clean_barcode and r_bar and clean_barcode == r_bar)
+        same_exact = bool(norm_key and r_key == norm_key)
+        same_title = bool(artist_title_key and r_at == artist_title_key)
+
+        if same_barcode or same_exact or same_title:
+            matches.append(dict(r))
+    return matches
+
+
+def insert_record(data: dict[str, Any]) -> int:
+    now = datetime.utcnow().isoformat()
+    norm_key = build_record_key(
+        data.get("artist", ""),
+        data.get("title", ""),
+        data.get("catalog_number", ""),
+    )
+    tracklist = data.get("tracklist", [])
+    if isinstance(tracklist, str):
+        tracklist_json = tracklist
+    else:
+        tracklist_json = json.dumps(tracklist, ensure_ascii=False)
+
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO records (
+                artist, title, normalized_key, year, label, catalog_number,
+                barcode, price_paid, cover_url, tracklist_json, spotify_album_id,
+                status, confidence, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                data["artist"].strip(),
+                data["title"].strip(),
+                norm_key,
+                data.get("year"),
+                (data.get("label") or "").strip(),
+                (data.get("catalog_number") or "").strip(),
+                (data.get("barcode") or "").strip(),
+                float(data.get("price_paid") or 0.0),
+                (data.get("cover_url") or "").strip(),
+                tracklist_json,
+                (data.get("spotify_album_id") or "").strip(),
+                data.get("status", "confirmed"),
+                data.get("confidence", "medium"),
+                now,
+                now,
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def update_record(record_id: int, data: dict[str, Any]) -> None:
+    now = datetime.utcnow().isoformat()
+    norm_key = build_record_key(
+        data.get("artist", ""),
+        data.get("title", ""),
+        data.get("catalog_number", ""),
+    )
+    tracklist_json = json.dumps(data.get("tracklist", []), ensure_ascii=False)
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE records
+            SET artist = ?, title = ?, normalized_key = ?, year = ?, label = ?,
+                catalog_number = ?, barcode = ?, price_paid = ?, cover_url = ?,
+                tracklist_json = ?, spotify_album_id = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                data["artist"].strip(),
+                data["title"].strip(),
+                norm_key,
+                data.get("year"),
+                (data.get("label") or "").strip(),
+                (data.get("catalog_number") or "").strip(),
+                (data.get("barcode") or "").strip(),
+                float(data.get("price_paid") or 0.0),
+                (data.get("cover_url") or "").strip(),
+                tracklist_json,
+                (data.get("spotify_album_id") or "").strip(),
+                now,
+                record_id,
+            ),
+        )
+
+
+def list_records(search: str = "") -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM records WHERE status = 'confirmed' ORDER BY artist ASC, title ASC"
+        ).fetchall()
+
+    items = [dict(r) for r in rows]
+    q = (search or "").strip().lower()
+    if not q:
+        return items
+    return [
+        it
+        for it in items
+        if q in (it["artist"] or "").lower()
+        or q in (it["title"] or "").lower()
+        or q in (it["label"] or "").lower()
+        or q in (it["catalog_number"] or "").lower()
+    ]
+
+
+def get_totals() -> tuple[int, float]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS total_count, COALESCE(SUM(price_paid), 0.0) AS total_spent
+            FROM records
+            WHERE status = 'confirmed'
+            """
+        ).fetchone()
+    return int(row["total_count"]), float(row["total_spent"])
+
+
+# ---------------------------------------------------------------------------
+# Análise de foto com Gemini Multimodal
+# ---------------------------------------------------------------------------
+def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
+    api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
+    if not api_key:
+        raise RuntimeError(
+            "GEMINI_API_KEY não configurada. Defina no ambiente ou em .streamlit/secrets.toml."
+        )
+
+    client = genai.Client(api_key=api_key)
+    buf = BytesIO()
+    image.convert("RGB").save(buf, format="JPEG", quality=90)
+
+    prompt = """
+    Analise esta foto de discos de vinil (lombadas, capas ou rótulos).
+    Identifique cada disco visível e retorne EXCLUSIVAMENTE um JSON válido (sem markdown)
+    no formato:
+    {
+      "records": [
+        {
+          "artist": "string",
+          "title": "string",
+          "year": 1980,
+          "label": "string",
+          "catalog_number": "string",
+          "barcode": "string",
+          "confidence": "high|medium|low"
+        }
+      ]
+    }
+    Se algum campo não estiver legível, use "" ou null.
+    """
+
+    response = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"),
+            prompt,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1,
+        ),
+    )
+
+    payload = json.loads(response.text or "{}")
+    records = payload.get("records", [])
+    return records if isinstance(records, list) else []
+
+
+# ---------------------------------------------------------------------------
+# Enriquecimento: Capa + Tracklist (MusicBrainz / Cover Art Archive)
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
+    headers = {"User-Agent": "VinilCatalog/1.0 (local-collection)"}
+    result = {"cover_url": "", "tracklist": [], "year": None}
+
+    try:
+        query = f'artist:"{artist}" AND release:"{title}"'
+        resp = requests.get(
+            "https://musicbrainz.org/ws/2/release",
+            params={"query": query, "fmt": "json", "limit": 5},
+            headers=headers,
+            timeout=10,
+        )
+        resp.raise_for_status()
+        releases = resp.json().get("releases", [])
+        if not releases:
+            return result
+
+        # Prefere um release que tenha capa no Cover Art Archive
+        selected = releases[0]
+        cover_url = ""
+        for rel in releases:
+            mbid = rel.get("id")
+            if not mbid:
+                continue
+            caa = requests.get(
+                f"https://coverartarchive.org/release/{mbid}/front-500",
+                headers=headers,
+                timeout=8,
+            )
+            if caa.status_code == 200:
+                selected = rel
+                cover_url = f"https://coverartarchive.org/release/{mbid}/front-500"
+                break
+
+        mbid = selected.get("id")
+        tracks: list[str] = []
+        if mbid:
+            det = requests.get(
+                f"https://musicbrainz.org/ws/2/release/{mbid}",
+                params={"inc": "recordings", "fmt": "json"},
+                headers=headers,
+                timeout=10,
+            )
+            if det.status_code == 200:
+                media = det.json().get("media", [])
+                for medium in media:
+                    for tr in medium.get("tracks", []):
+                        t_title = tr.get("title")
+                        if t_title:
+                            tracks.append(t_title)
+
+        date_str = selected.get("date") or ""
+        year_match = re.search(r"\d{4}", date_str)
+        result["cover_url"] = cover_url
+        result["tracklist"] = tracks
+        result["year"] = int(year_match.group(0)) if year_match else None
+    except Exception:
+        pass
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Spotify embed helper (via oEmbed público ou ID direto)
+# ---------------------------------------------------------------------------
+def resolve_spotify_album_id(artist: str, title: str, existing_id: str = "") -> str:
+    if existing_id:
+        match = re.search(r"album/([a-zA-Z0-9]+)", existing_id)
+        return match.group(1) if match else existing_id.strip()
+
+    token = os.getenv("SPOTIFY_ACCESS_TOKEN") or st.secrets.get("SPOTIFY_ACCESS_TOKEN", "")
+    if not token:
+        return ""
+
+    try:
+        resp = requests.get(
+            "https://api.spotify.com/v1/search",
+            headers={"Authorization": f"Bearer {token}"},
+            params={"q": f"album:{title} artist:{artist}", "type": "album", "limit": 1},
+            timeout=8,
+        )
+        if resp.status_code == 200:
+            items = resp.json().get("albums", {}).get("items", [])
+            if items:
+                return items[0]["id"]
+    except Exception:
+        pass
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Navegação (Landing Page + Páginas)
+# ---------------------------------------------------------------------------
+init_db()
+
+if "page" not in st.session_state:
+    st.session_state.page = "home"
+if "pending_drafts" not in st.session_state:
+    st.session_state.pending_drafts = []
+
+
+def render_home() -> None:
+    st.title("💿 Catálogo de Discos de Vinil")
+    st.write("Selecione uma opção para iniciar:")
+
+    col1, col2 = st.columns(2, gap="large")
+    with col1:
+        st.subheader("Cadastrar Discos")
+        st.caption("Envie uma foto, valide duplicidades, ajuste campos e informe o valor pago.")
+        if st.button("Ir para Cadastro", type="primary", use_container_width=True):
+            st.session_state.page = "cadastro"
+            st.rerun()
+
+    with col2:
+        st.subheader("Consultar Base de Dados")
+        st.caption("Dashboard com totais, busca por menu, capa, faixas e player do Spotify.")
+        if st.button("Ir para Consulta", use_container_width=True):
+            st.session_state.page = "consulta"
+            st.rerun()
+
+
+def render_cadastro() -> None:
+    col_top, _ = st.columns([1, 5])
+    with col_top:
+        if st.button("← Voltar ao início"):
+            st.session_state.page = "home"
+            st.rerun()
+
+    st.header("Cadastro de Discos por Foto")
+    uploaded = st.file_uploader(
+        "Envie uma foto da lombada, lote de discos ou capa",
+        type=["jpg", "jpeg", "png", "webp"],
+    )
+
+    if uploaded is not None:
+        img = Image.open(uploaded)
+        st.image(img, caption="Imagem enviada", width=420)
+
+        if st.button("Analisar foto e identificar discos", type="primary"):
+            with st.spinner("Analisando imagem e verificando metadados..."):
+                try:
+                    detected = analyze_vinyl_photo(img)
+                except Exception as exc:
+                    st.error(f"Falha na análise: {exc}")
+                    detected = []
+
+                drafts: list[dict[str, Any]] = []
+                for item in detected:
+                    artist = item.get("artist") or "Artista não identificado"
+                    title = item.get("title") or "Álbum não identificado"
+                    meta = fetch_metadata_and_cover(artist, title)
+                    dups = find_duplicates(
+                        artist,
+                        title,
+                        barcode=item.get("barcode", ""),
+                        catalog_number=item.get("catalog_number", ""),
+                    )
+                    drafts.append(
+                        {
+                            "artist": artist,
+                            "title": title,
+                            "year": item.get("year") or meta.get("year"),
+                            "label": item.get("label") or "",
+                            "catalog_number": item.get("catalog_number") or "",
+                            "barcode": item.get("barcode") or "",
+                            "price_paid": 0.0,
+                            "cover_url": meta.get("cover_url") or "",
+                            "tracklist": meta.get("tracklist") or [],
+                            "spotify_album_id": "",
+                            "confidence": item.get("confidence") or "medium",
+                            "duplicates": dups,
+                        }
+                    )
+
+                st.session_state.pending_drafts = drafts
+                if not drafts:
+                    st.session_state.pending_drafts = [
+                        {
+                            "artist": "",
+                            "title": "",
+                            "year": None,
+                            "label": "",
+                            "catalog_number": "",
+                            "barcode": "",
+                            "price_paid": 0.0,
+                            "cover_url": "",
+                            "tracklist": [],
+                            "spotify_album_id": "",
+                            "confidence": "manual",
+                            "duplicates": [],
+                        }
+                    ]
+
+    if st.session_state.pending_drafts:
+        st.divider()
+        st.subheader("Confirmação e correção antes de salvar")
+        st.info("Revise os dados extraídos, corrija o que for necessário e informe o valor pago.")
+
+        saved_indices: list[int] = []
+        for idx, draft in enumerate(st.session_state.pending_drafts):
+            dups = find_duplicates(
+                draft.get("artist", ""),
+                draft.get("title", ""),
+                draft.get("barcode", ""),
+                draft.get("catalog_number", ""),
+            )
+
+            with st.expander(
+                f"Disco #{idx + 1}: {draft.get('artist') or 'Sem artista'} — {draft.get('title') or 'Sem título'}",
+                expanded=True,
+            ):
+                if dups:
+                    dup_labels = ", ".join(
+                        f"#{d['id']} ({d['artist']} - {d['title']})" for d in dups
+                    )
+                    st.warning(f"Possível duplicidade encontrada na base: {dup_labels}")
+
+                c1, c2, c3 = st.columns(3)
+                artist = c1.text_input("Artista", value=draft.get("artist", ""), key=f"art_{idx}")
+                title = c2.text_input("Título do disco", value=draft.get("title", ""), key=f"tit_{idx}")
+                price_paid = c3.number_input(
+                    "Valor pago (R$)",
+                    min_value=0.0,
+                    step=5.0,
+                    value=float(draft.get("price_paid") or 0.0),
+                    key=f"price_{idx}",
+                )
+
+                c4, c5, c6, c7 = st.columns(4)
+                year = c4.number_input(
+                    "Ano",
+                    min_value=1900,
+                    max_value=2030,
+                    value=int(draft["year"]) if draft.get("year") else 1980,
+                    key=f"yr_{idx}",
+                )
+                label = c5.text_input("Selo / Gravadora", value=draft.get("label", ""), key=f"lbl_{idx}")
+                cat = c6.text_input("Nº de catálogo", value=draft.get("catalog_number", ""), key=f"cat_{idx}")
+                barcode = c7.text_input("Código de barras", value=draft.get("barcode", ""), key=f"bar_{idx}")
+
+                spotify_ref = st.text_input(
+                    "ID ou URL do álbum no Spotify (opcional)",
+                    value=draft.get("spotify_album_id", ""),
+                    key=f"sp_{idx}",
+                )
+
+                col_save, col_skip = st.columns([1, 1])
+                if col_save.button("Confirmar e salvar disco", key=f"save_{idx}", type="primary"):
+                    if not artist.strip() or not title.strip():
+                        st.error("Informe ao menos artista e título.")
+                    else:
+                        meta = fetch_metadata_and_cover(artist, title)
+                        sp_id = resolve_spotify_album_id(artist, title, spotify_ref)
+                        insert_record(
+                            {
+                                "artist": artist,
+                                "title": title,
+                                "year": int(year),
+                                "label": label,
+                                "catalog_number": cat,
+                                "barcode": barcode,
+                                "price_paid": price_paid,
+                                "cover_url": draft.get("cover_url") or meta.get("cover_url", ""),
+                                "tracklist": draft.get("tracklist") or meta.get("tracklist", []),
+                                "spotify_album_id": sp_id,
+                                "confidence": draft.get("confidence", "manual"),
+                            }
+                        )
+                        saved_indices.append(idx)
+                        st.success(f"Disco '{artist} - {title}' salvo com sucesso.")
+
+                if col_skip.button("Descartar rascunho", key=f"skip_{idx}"):
+                    saved_indices.append(idx)
+
+        if saved_indices:
+            st.session_state.pending_drafts = [
+                d for i, d in enumerate(st.session_state.pending_drafts) if i not in saved_indices
+            ]
+            st.rerun()
+
+
+def render_consulta() -> None:
+    col_top, _ = st.columns([1, 5])
+    with col_top:
+        if st.button("← Voltar ao início"):
+            st.session_state.page = "home"
+            st.rerun()
+
+    st.header("Dashboard da Coleção")
+
+    total_count, total_spent = get_totals()
+    k1, k2 = st.columns(2)
+    k1.metric("Total de discos", total_count)
+    k2.metric("Valor total investido", f"R$ {total_spent:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
+
+    st.divider()
+    search = st.text_input("Buscar por artista, álbum, selo ou catálogo")
+    records = list_records(search)
+
+    if not records:
+        st.info("Nenhum disco encontrado na base.")
+        return
+
+    options = {
+        f"{r['artist']} — {r['title']} ({r['year'] or 's/d'}) [#{r['id']}]": r
+        for r in records
+    }
+    selected_label = st.selectbox("Selecione um disco no menu", list(options.keys()))
+    rec = options[selected_label]
+
+    # Layout solicitado: capa (~30% da tela) à esquerda, faixas à direita
+    col_cover, col_tracks = st.columns([3, 7], gap="large")
+
+    with col_cover:
+        if rec.get("cover_url"):
+            st.image(rec["cover_url"], caption=f"{rec['artist']} - {rec['title']}", use_container_width=True)
+        else:
+            st.warning("Capa não encontrada nos provedores consultados.")
+
+        st.markdown(f"**Selo:** {rec.get('label') or '—'}")
+        st.markdown(f"**Ano:** {rec.get('year') or '—'}")
+        st.markdown(f"**Catálogo:** {rec.get('catalog_number') or '—'}")
+        st.markdown(f"**Valor pago:** R$ {float(rec.get('price_paid') or 0.0):,.2f}")
+
+    with col_tracks:
+        st.subheader("Faixas do álbum")
+        try:
+            tracks = json.loads(rec.get("tracklist_json") or "[]")
+        except Exception:
+            tracks = []
+
+        if tracks:
+            for i, track in enumerate(tracks, start=1):
+                st.write(f"{i}. {track}")
+        else:
+            st.caption("Tracklist não disponível para este registro.")
+
+        st.subheader("Ouvir no Spotify")
+        sp_id = (rec.get("spotify_album_id") or "").strip()
+        if sp_id:
+            embed_url = f"https://open.spotify.com/embed/album/{sp_id}"
+            st.components.v1.iframe(embed_url, height=352)
+        else:
+            st.caption(
+                "Sem ID de álbum do Spotify vinculado. Configure SPOTIFY_ACCESS_TOKEN ou informe o link/ID do álbum na edição."
+            )
+
+    with st.expander("Editar dados ou valor pago deste disco"):
+        new_artist = st.text_input("Artista", value=rec["artist"], key="ed_art")
+        new_title = st.text_input("Título", value=rec["title"], key="ed_tit")
+        new_price = st.number_input(
+            "Valor pago (R$)",
+            min_value=0.0,
+            step=5.0,
+            value=float(rec.get("price_paid") or 0.0),
+            key="ed_price",
+        )
+        new_cover = st.text_input("URL da capa", value=rec.get("cover_url") or "", key="ed_cov")
+        new_sp = st.text_input("ID ou URL Spotify", value=rec.get("spotify_album_id") or "", key="ed_sp")
+        tracks_text = st.text_area(
+            "Faixas (uma por linha)",
+            value="\n".join(tracks),
+            height=160,
+            key="ed_tracks",
+        )
+
+        if st.button("Salvar alterações"):
+            updated_tracks = [line.strip() for line in tracks_text.splitlines() if line.strip()]
+            sp_clean = resolve_spotify_album_id(new_artist, new_title, new_sp)
+            update_record(
+                rec["id"],
+                {
+                    "artist": new_artist,
+                    "title": new_title,
+                    "year": rec.get("year"),
+                    "label": rec.get("label") or "",
+                    "catalog_number": rec.get("catalog_number") or "",
+                    "barcode": rec.get("barcode") or "",
+                    "price_paid": new_price,
+                    "cover_url": new_cover,
+                    "tracklist": updated_tracks,
+                    "spotify_album_id": sp_clean,
+                },
+            )
+            st.success("Registro atualizado.")
+            st.rerun()
+
+
+if st.session_state.page == "home":
+    render_home()
+elif st.session_state.page == "cadastro":
+    render_cadastro()
+else:
+    render_consulta()
