@@ -6,6 +6,7 @@ import random
 import re
 import sqlite3
 import time
+import uuid
 from datetime import datetime
 from io import BytesIO
 from typing import Any
@@ -18,6 +19,10 @@ from google.genai.errors import APIError
 from PIL import Image
 
 DB_PATH = os.getenv("VINIL_DB_PATH", "vinil_colecao.db")
+
+# Modelos tentados em ordem. Se um estiver sobrecarregado, o próximo assume.
+FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flash-lite"]
+TRANSIENT_CODES = (429, 500, 502, 503, 504)
 
 st.set_page_config(
     page_title="Acervo de Vinil",
@@ -82,6 +87,7 @@ def build_record_key(artist: str, title: str, catalog_number: str = "") -> str:
 
 def empty_draft(confidence: str = "manual") -> dict[str, Any]:
     return {
+        "uid": uuid.uuid4().hex,
         "artist": "",
         "title": "",
         "year": None,
@@ -286,19 +292,16 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
     Se algum campo não estiver legível, use "" ou null.
     """
 
-    preferred = (
-        os.getenv("GEMINI_MODEL")
-        or st.secrets.get("GEMINI_MODEL", "")
+    preferred = str(
+        os.getenv("GEMINI_MODEL") or st.secrets.get("GEMINI_MODEL", "")
     ).strip()
-    models_to_try = [
-        m for m in [preferred, "gemini-3.5-flash-lite", "gemini-2.5-flash"] if m
-    ]
-    models_to_try = list(dict.fromkeys(models_to_try))
+    models = list(dict.fromkeys(m for m in [preferred, *FALLBACK_MODELS] if m))
 
     last_error: Exception | None = None
+    rounds = 3
 
-    for model_name in models_to_try:
-        for attempt in range(3):
+    for round_number in range(rounds):
+        for model_name in list(models):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -316,18 +319,26 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
                 return records if isinstance(records, list) else []
             except APIError as exc:
                 last_error = exc
-                status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-                if status in (429, 503) and attempt < 2:
-                    time.sleep(min(2 ** attempt, 6) + random.uniform(0.2, 1.0))
-                    continue
-                break
+                if exc.code in (401, 403):
+                    raise RuntimeError(
+                        "A chave do Gemini foi recusada. Confira a configuração."
+                    ) from exc
+                if exc.code not in TRANSIENT_CODES:
+                    models.remove(model_name)
             except Exception as exc:
                 last_error = exc
-                break
 
-    raise RuntimeError(
-        f"Serviço temporariamente indisponível após retentativas: {last_error}"
-    )
+        if not models:
+            break
+        if round_number < rounds - 1:
+            time.sleep(5 * 2**round_number + random.uniform(0.2, 1.0))
+
+    if isinstance(last_error, APIError) and last_error.code in TRANSIENT_CODES:
+        raise RuntimeError(
+            "O serviço do Google está sobrecarregado ou no limite de uso. "
+            "Aguarde alguns minutos e clique em Analisar novamente."
+        )
+    raise RuntimeError(f"Não foi possível analisar a foto: {last_error}")
 
 
 # ---------------------------------------------------------------------------
@@ -496,6 +507,7 @@ def render_cadastro() -> None:
                         )
                         drafts.append(
                             {
+                                "uid": uuid.uuid4().hex,
                                 "artist": artist,
                                 "title": title,
                                 "year": item.get("year") or meta.get("year"),
@@ -535,6 +547,8 @@ def render_cadastro() -> None:
                 catalog_number=draft.get("catalog_number", ""),
             )
 
+            uid = draft.get("uid", idx)
+
             with st.expander(
                 f"Disco #{idx + 1}: {draft.get('artist') or 'Sem artista'} — {draft.get('title') or 'Sem título'}",
                 expanded=True,
@@ -546,14 +560,14 @@ def render_cadastro() -> None:
                     st.warning(f"Possível duplicidade encontrada na base: {dup_labels}")
 
                 c1, c2, c3 = st.columns(3)
-                artist = c1.text_input("Artista", value=draft.get("artist", ""), key=f"art_{idx}")
-                title = c2.text_input("Título do disco", value=draft.get("title", ""), key=f"tit_{idx}")
+                artist = c1.text_input("Artista", value=draft.get("artist", ""), key=f"art_{uid}")
+                title = c2.text_input("Título do disco", value=draft.get("title", ""), key=f"tit_{uid}")
                 price_paid = c3.number_input(
                     "Valor pago (R$)",
                     min_value=0.0,
                     step=5.0,
                     value=float(draft.get("price_paid") or 0.0),
-                    key=f"price_{idx}",
+                    key=f"price_{uid}",
                 )
 
                 c4, c5, c6, c7 = st.columns(4)
@@ -562,20 +576,20 @@ def render_cadastro() -> None:
                     min_value=1900,
                     max_value=2030,
                     value=int(draft["year"]) if draft.get("year") else 1980,
-                    key=f"yr_{idx}",
+                    key=f"yr_{uid}",
                 )
-                label = c5.text_input("Selo / Gravadora", value=draft.get("label", ""), key=f"lbl_{idx}")
-                cat = c6.text_input("Nº de catálogo", value=draft.get("catalog_number", ""), key=f"cat_{idx}")
-                barcode = c7.text_input("Código de barras", value=draft.get("barcode", ""), key=f"bar_{idx}")
+                label = c5.text_input("Selo / Gravadora", value=draft.get("label", ""), key=f"lbl_{uid}")
+                cat = c6.text_input("Nº de catálogo", value=draft.get("catalog_number", ""), key=f"cat_{uid}")
+                barcode = c7.text_input("Código de barras", value=draft.get("barcode", ""), key=f"bar_{uid}")
 
                 spotify_ref = st.text_input(
                     "ID ou URL do álbum no Spotify (opcional)",
                     value=draft.get("spotify_album_id", ""),
-                    key=f"sp_{idx}",
+                    key=f"sp_{uid}",
                 )
 
                 col_save, col_skip = st.columns([1, 1])
-                if col_save.button("Confirmar e salvar disco", key=f"save_{idx}", type="primary"):
+                if col_save.button("Confirmar e salvar disco", key=f"save_{uid}", type="primary"):
                     if not artist.strip() or not title.strip():
                         st.error("Informe ao menos artista e título.")
                     else:
@@ -599,7 +613,7 @@ def render_cadastro() -> None:
                         saved_indices.append(idx)
                         st.success(f"Disco '{artist} - {title}' salvo com sucesso.")
 
-                if col_skip.button("Descartar rascunho", key=f"skip_{idx}"):
+                if col_skip.button("Descartar rascunho", key=f"skip_{uid}"):
                     saved_indices.append(idx)
 
         if saved_indices:
@@ -678,22 +692,22 @@ def render_consulta() -> None:
             )
 
     with st.expander("Editar dados ou valor pago deste disco"):
-        new_artist = st.text_input("Artista", value=rec["artist"], key="ed_art")
-        new_title = st.text_input("Título", value=rec["title"], key="ed_tit")
+        new_artist = st.text_input("Artista", value=rec["artist"], key=f"ed_art_{rec['id']}")
+        new_title = st.text_input("Título", value=rec["title"], key=f"ed_tit_{rec['id']}")
         new_price = st.number_input(
             "Valor pago (R$)",
             min_value=0.0,
             step=5.0,
             value=float(rec.get("price_paid") or 0.0),
-            key="ed_price",
+            key=f"ed_price_{rec['id']}",
         )
-        new_cover = st.text_input("URL da capa", value=rec.get("cover_url") or "", key="ed_cov")
-        new_sp = st.text_input("ID ou URL Spotify", value=rec.get("spotify_album_id") or "", key="ed_sp")
+        new_cover = st.text_input("URL da capa", value=rec.get("cover_url") or "", key=f"ed_cov_{rec['id']}")
+        new_sp = st.text_input("ID ou URL Spotify", value=rec.get("spotify_album_id") or "", key=f"ed_sp_{rec['id']}")
         tracks_text = st.text_area(
             "Faixas (uma por linha)",
             value="\n".join(tracks),
             height=160,
-            key="ed_tracks",
+            key=f"ed_tracks_{rec['id']}",
         )
 
         if st.button("Salvar alterações"):
