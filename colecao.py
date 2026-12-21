@@ -2,6 +2,7 @@
 
 import json
 import os
+import random
 import re
 import sqlite3
 import time
@@ -241,7 +242,7 @@ def get_totals() -> tuple[int, float]:
 
 
 # ---------------------------------------------------------------------------
-# Análise de foto com Gemini Multimodal (retry 503/429 + fallback + resize)
+# Análise de foto com Gemini Multimodal (retry 503/429 + jitter + fallback)
 # ---------------------------------------------------------------------------
 def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
     api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
@@ -297,7 +298,7 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
     last_error: Exception | None = None
 
     for model_name in models_to_try:
-        for attempt in range(4):
+        for attempt in range(3):
             try:
                 response = client.models.generate_content(
                     model=model_name,
@@ -316,8 +317,8 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
             except APIError as exc:
                 last_error = exc
                 status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
-                if status in (429, 503) and attempt < 3:
-                    time.sleep(min(2 ** attempt, 8))
+                if status in (429, 503) and attempt < 2:
+                    time.sleep(min(2 ** attempt, 6) + random.uniform(0.2, 1.0))
                     continue
                 break
             except Exception as exc:
