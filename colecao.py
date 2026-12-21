@@ -1,5 +1,6 @@
 # Sistema de gerenciamento de coleção de discos de vinil
 
+import html
 import json
 import os
 import random
@@ -249,6 +250,34 @@ def get_totals() -> tuple[int, float]:
             """
         ).fetchone()
     return int(row["total_count"]), float(row["total_spent"])
+
+
+def get_recent_covers(limit: int = 36) -> list[dict[str, str]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT artist, title, cover_url
+            FROM records
+            WHERE status = 'confirmed'
+              AND cover_url IS NOT NULL
+              AND TRIM(cover_url) != ''
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    covers: list[dict[str, str]] = []
+    for r in rows:
+        url = (r["cover_url"] or "").strip()
+        if url.startswith(("https://", "http://")):
+            covers.append(
+                {
+                    "artist": r["artist"] or "",
+                    "title": r["title"] or "",
+                    "url": url,
+                }
+            )
+    return covers
 
 
 # ---------------------------------------------------------------------------
@@ -549,21 +578,218 @@ if "analysis_error" not in st.session_state:
     st.session_state.analysis_error = ""
 
 
+def _render_home_dynamic_backdrop(covers: list[dict[str, str]]) -> None:
+    if covers:
+        # Duplica o conjunto para permitir rolagem contínua sem buracos
+        tiles = (covers * 2)[:48]
+        tiles_html = "\n".join(
+            f'<div class="vinyl-tile"><img src="{html.escape(item["url"], quote=True)}" '
+            f'alt="{html.escape(item["artist"])} - {html.escape(item["title"])}" '
+            f'loading="lazy" referrerpolicy="no-referrer" /></div>'
+            for item in tiles
+        )
+    else:
+        placeholder_tiles = "\n".join(
+            f'<div class="vinyl-tile vinyl-tile--empty"><span>VINYL</span></div>'
+            for _ in range(24)
+        )
+        tiles_html = placeholder_tiles
+
+    st.markdown(
+        f"""
+        <style>
+        .stApp {{
+            background: radial-gradient(circle at 20% 15%, #1d1814 0%, #0d0b0a 62%, #070606 100%);
+            overflow-x: hidden;
+        }}
+        .vinyl-backdrop {{
+            position: fixed;
+            inset: -8%;
+            z-index: 0;
+            pointer-events: none;
+            overflow: hidden;
+            opacity: 0.34;
+            filter: blur(2.5px) saturate(1.12) contrast(1.06);
+            transform: rotate(-6deg) scale(1.08);
+        }}
+        .vinyl-backdrop__grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
+            gap: 14px;
+            animation: vinylDrift 42s linear infinite alternate;
+        }}
+        .vinyl-tile {{
+            aspect-ratio: 1 / 1;
+            border-radius: 10px;
+            overflow: hidden;
+            background: linear-gradient(135deg, #25201c, #12100f);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+        }}
+        .vinyl-tile img {{
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }}
+        .vinyl-tile--empty {{
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: rgba(255, 224, 178, 0.22);
+            font-size: 0.72rem;
+            letter-spacing: 0.28em;
+            font-weight: 600;
+        }}
+        .vinyl-backdrop__vignette {{
+            position: fixed;
+            inset: 0;
+            z-index: 0;
+            pointer-events: none;
+            background:
+                radial-gradient(circle at 50% 35%, rgba(12, 10, 9, 0.32) 0%, rgba(9, 8, 8, 0.86) 72%),
+                linear-gradient(180deg, rgba(9, 8, 8, 0.65) 0%, rgba(9, 8, 8, 0.92) 100%);
+        }}
+        @keyframes vinylDrift {{
+            0% {{ transform: translate3d(0, 0, 0); }}
+            100% {{ transform: translate3d(-48px, -36px, 0); }}
+        }}
+        .block-container {{
+            position: relative;
+            z-index: 1;
+        }}
+        .vinyl-hero {{
+            position: relative;
+            padding: 2.6rem 2.4rem 2.2rem;
+            margin-top: 1.4rem;
+            margin-bottom: 1.8rem;
+            border-radius: 22px;
+            background: rgba(18, 15, 14, 0.72);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 214, 165, 0.16);
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+        }}
+        .vinyl-eyebrow {{
+            display: inline-block;
+            font-size: 0.76rem;
+            letter-spacing: 0.18em;
+            text-transform: uppercase;
+            color: #e6b87d;
+            margin-bottom: 0.6rem;
+            font-weight: 600;
+        }}
+        .vinyl-title {{
+            font-size: clamp(2.1rem, 4vw, 3.2rem);
+            line-height: 1.08;
+            font-weight: 700;
+            color: #faf4ec;
+            margin: 0 0 0.65rem 0;
+            letter-spacing: -0.02em;
+        }}
+        .vinyl-subtitle {{
+            color: rgba(245, 236, 224, 0.82);
+            font-size: 1.05rem;
+            margin: 0 0 1.4rem 0;
+            max-width: 62ch;
+        }}
+        .vinyl-stats {{
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.85rem;
+        }}
+        .vinyl-pill {{
+            padding: 0.5rem 0.95rem;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.06);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            color: #f3e8d8;
+            font-size: 0.88rem;
+        }}
+        .vinyl-card {{
+            padding: 1.65rem 1.65rem 1.35rem;
+            border-radius: 18px;
+            background: rgba(20, 17, 16, 0.78);
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            box-shadow: 0 16px 38px rgba(0, 0, 0, 0.42);
+            margin-bottom: 0.85rem;
+        }}
+        .vinyl-card h3 {{
+            margin: 0 0 0.45rem 0;
+            color: #fff8ef;
+            font-size: 1.32rem;
+        }}
+        .vinyl-card p {{
+            margin: 0;
+            color: rgba(235, 225, 212, 0.78);
+            font-size: 0.95rem;
+            line-height: 1.45;
+        }}
+        </style>
+        <div class="vinyl-backdrop" aria-hidden="true">
+            <div class="vinyl-backdrop__grid">
+                {tiles_html}
+            </div>
+        </div>
+        <div class="vinyl-backdrop__vignette" aria-hidden="true"></div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
 def render_home() -> None:
-    st.title("💿 Catálogo de Discos de Vinil")
-    st.write("Selecione uma opção para iniciar:")
+    total_count, total_spent = get_totals()
+    covers = get_recent_covers(limit=36)
+    _render_home_dynamic_backdrop(covers)
+
+    spent_fmt = f"R$ {total_spent:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    covers_label = f"{len(covers)} capas no mural" if covers else "Mural pronto para capas"
+
+    st.markdown(
+        f"""
+        <section class="vinyl-hero">
+            <span class="vinyl-eyebrow">Curadoria &amp; Catalogação</span>
+            <h1 class="vinyl-title">💿 Catálogo de Discos de Vinil</h1>
+            <p class="vinyl-subtitle">
+                Selecione uma opção para iniciar — o mural ao fundo acompanha automaticamente as capas adicionadas ao acervo.
+            </p>
+            <div class="vinyl-stats">
+                <span class="vinyl-pill"><strong>{total_count}</strong> discos catalogados</span>
+                <span class="vinyl-pill"><strong>{spent_fmt}</strong> investidos</span>
+                <span class="vinyl-pill">{html.escape(covers_label)}</span>
+            </div>
+        </section>
+        """,
+        unsafe_allow_html=True,
+    )
 
     col1, col2 = st.columns(2, gap="large")
     with col1:
-        st.subheader("Cadastrar Discos")
-        st.caption("Envie uma foto, valide duplicidades, ajuste campos e informe o valor pago.")
+        st.markdown(
+            """
+            <div class="vinyl-card">
+                <h3>Cadastrar Discos</h3>
+                <p>Envie uma foto, valide duplicidades, ajuste campos e informe o valor pago.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
         if st.button("Ir para Cadastro", type="primary", use_container_width=True):
             st.session_state.page = "cadastro"
             st.rerun()
 
     with col2:
-        st.subheader("Consultar Base de Dados")
-        st.caption("Dashboard com totais, busca por menu, capa, faixas e player do YouTube.")
+        st.markdown(
+            """
+            <div class="vinyl-card">
+                <h3>Consultar Base de Dados</h3>
+                <p>Dashboard com totais, busca por menu, capa, faixas e player do YouTube.</p>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
         if st.button("Ir para Consulta", use_container_width=True):
             st.session_state.page = "consulta"
             st.rerun()
@@ -869,5 +1095,3 @@ elif st.session_state.page == "cadastro":
     render_cadastro()
 else:
     render_consulta()
-
-
