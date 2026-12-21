@@ -6,6 +6,7 @@ import random
 import re
 import sqlite3
 import time
+import unicodedata
 import uuid
 from datetime import datetime
 from io import BytesIO
@@ -347,65 +348,132 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Enriquecimento: Capa + Tracklist (MusicBrainz / Cover Art Archive)
 # ---------------------------------------------------------------------------
-@st.cache_data(ttl=86400, show_spinner=False)
-def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
-    headers = {"User-Agent": "VinilCatalog/1.0 (local-collection)"}
-    result = {"cover_url": "", "tracklist": [], "year": None}
+def fold(value: str) -> str:
+    """Remove acentos, pontuação e trechos entre parênteses para comparar nomes."""
+    value = re.sub(r"\(.*?\)|\[.*?\]", " ", value or "")
+    value = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode()
+    return " ".join(re.findall(r"[a-z0-9]+", value.lower()))
 
-    try:
-        query = f'artist:"{artist}" AND release:"{title}"'
-        resp = requests.get(
-            "https://musicbrainz.org/ws/2/release",
-            params={"query": query, "fmt": "json", "limit": 5},
+
+def same_album(artist: str, title: str, found: str) -> bool:
+    found = fold(found)
+    return all(part and part in found for part in (fold(artist), fold(title)))
+
+
+def get_json(url: str, **kwargs) -> dict[str, Any]:
+    kwargs.setdefault("headers", {"User-Agent": "VinilCatalog/1.0 (local-collection)"})
+    resp = requests.get(url, timeout=10, **kwargs)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def year_of(value: Any) -> int | None:
+    match = re.search(r"\d{4}", str(value or ""))
+    return int(match.group(0)) if match else None
+
+
+def from_discogs(artist: str, title: str) -> dict[str, Any]:
+    token = get_secret("DISCOGS_TOKEN")
+    if not token:
+        return {}
+    headers = {
+        "User-Agent": "VinilCatalog/1.0 (local-collection)",
+        "Authorization": f"Discogs token={token}",
+    }
+    # Prioriza a edição em vinil; se não houver, aceita qualquer formato.
+    for extra in ({"format": "Vinyl"}, {}):
+        results = get_json(
+            "https://api.discogs.com/database/search",
             headers=headers,
-            timeout=10,
+            params={"q": f"{artist} {title}", "type": "release", "per_page": 10, **extra},
+        ).get("results", [])
+        for item in results:
+            if item.get("cover_image") and same_album(artist, title, item.get("title", "")):
+                detail = get_json(item["resource_url"], headers=headers)
+                return {
+                    "cover_url": item["cover_image"],
+                    "tracklist": [
+                        t["title"]
+                        for t in detail.get("tracklist", [])
+                        if t.get("title") and t.get("type_", "track") == "track"
+                    ],
+                    "year": year_of(item.get("year")),
+                }
+    return {}
+
+
+def from_deezer(artist: str, title: str) -> dict[str, Any]:
+    results = get_json(
+        "https://api.deezer.com/search/album", params={"q": f"{artist} {title}"}
+    ).get("data", [])
+    for item in results:
+        name = f"{item.get('artist', {}).get('name', '')} {item.get('title', '')}"
+        if item.get("cover_xl") and same_album(artist, title, name):
+            tracks = get_json(f"https://api.deezer.com/album/{item['id']}/tracks?limit=100")
+            return {
+                "cover_url": item["cover_xl"],
+                "tracklist": [t["title"] for t in tracks.get("data", [])],
+                "year": None,
+            }
+    return {}
+
+
+def from_itunes(artist: str, title: str) -> dict[str, Any]:
+    results = get_json(
+        "https://itunes.apple.com/search",
+        params={"term": f"{artist} {title}", "entity": "album", "country": "BR", "limit": 10},
+    ).get("results", [])
+    for item in results:
+        name = f"{item.get('artistName', '')} {item.get('collectionName', '')}"
+        if item.get("artworkUrl100") and same_album(artist, title, name):
+            songs = get_json(
+                "https://itunes.apple.com/lookup",
+                params={"id": item["collectionId"], "entity": "song", "country": "BR"},
+            ).get("results", [])
+            return {
+                "cover_url": item["artworkUrl100"].replace("100x100", "600x600"),
+                "tracklist": [s["trackName"] for s in songs if s.get("wrapperType") == "track"],
+                "year": year_of(item.get("releaseDate")),
+            }
+    return {}
+
+
+def from_musicbrainz(artist: str, title: str) -> dict[str, Any]:
+    releases = get_json(
+        "https://musicbrainz.org/ws/2/release",
+        params={"query": f'artist:"{artist}" AND release:"{title}"', "fmt": "json", "limit": 5},
+    ).get("releases", [])
+    for rel in releases:
+        cover_url = f"https://coverartarchive.org/release/{rel['id']}/front-500"
+        if requests.head(cover_url, timeout=8, allow_redirects=True).status_code != 200:
+            continue
+        detail = get_json(
+            f"https://musicbrainz.org/ws/2/release/{rel['id']}",
+            params={"inc": "recordings", "fmt": "json"},
         )
-        resp.raise_for_status()
-        releases = resp.json().get("releases", [])
-        if not releases:
-            return result
+        return {
+            "cover_url": cover_url,
+            "tracklist": [
+                t["title"] for m in detail.get("media", []) for t in m.get("tracks", [])
+            ],
+            "year": year_of(rel.get("date")),
+        }
+    return {}
 
-        selected = releases[0]
-        cover_url = ""
-        for rel in releases:
-            mbid = rel.get("id")
-            if not mbid:
-                continue
-            caa = requests.get(
-                f"https://coverartarchive.org/release/{mbid}/front-500",
-                headers=headers,
-                timeout=8,
-            )
-            if caa.status_code == 200:
-                selected = rel
-                cover_url = f"https://coverartarchive.org/release/{mbid}/front-500"
-                break
 
-        mbid = selected.get("id")
-        tracks: list[str] = []
-        if mbid:
-            det = requests.get(
-                f"https://musicbrainz.org/ws/2/release/{mbid}",
-                params={"inc": "recordings", "fmt": "json"},
-                headers=headers,
-                timeout=10,
-            )
-            if det.status_code == 200:
-                media = det.json().get("media", [])
-                for medium in media:
-                    for tr in medium.get("tracks", []):
-                        t_title = tr.get("title")
-                        if t_title:
-                            tracks.append(t_title)
-
-        date_str = selected.get("date") or ""
-        year_match = re.search(r"\d{4}", date_str)
-        result["cover_url"] = cover_url
-        result["tracklist"] = tracks
-        result["year"] = int(year_match.group(0)) if year_match else None
-    except Exception:
-        pass
-
+def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
+    # Consulta as bases em sequência até encontrar a capa.
+    # Sem cache: uma busca sem resultado pode ser repetida logo em seguida.
+    result: dict[str, Any] = {"cover_url": "", "tracklist": [], "year": None}
+    for source in (from_discogs, from_deezer, from_itunes, from_musicbrainz):
+        try:
+            found = source(artist, title)
+        except (requests.RequestException, KeyError, ValueError):
+            continue
+        for key, value in found.items():
+            result[key] = result[key] or value
+        if result["cover_url"] and result["tracklist"]:
+            break
     return result
 
 
@@ -696,6 +764,26 @@ def render_consulta() -> None:
             st.image(rec["cover_url"], caption=f"{rec['artist']} - {rec['title']}", use_container_width=True)
         else:
             st.warning("Capa não encontrada nos provedores consultados.")
+
+        if not rec.get("cover_url") and st.button("Buscar capa novamente", key=f"cover_{rec['id']}"):
+            with st.spinner("Consultando as bases de capas..."):
+                meta = fetch_metadata_and_cover(rec["artist"], rec["title"])
+            if meta["cover_url"]:
+                saved_tracks = json.loads(rec.get("tracklist_json") or "[]")
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE records SET cover_url = ?, tracklist_json = ? WHERE id = ?",
+                        (
+                            meta["cover_url"],
+                            json.dumps(saved_tracks or meta["tracklist"], ensure_ascii=False),
+                            rec["id"],
+                        ),
+                    )
+                st.session_state.pop(f"ed_cov_{rec['id']}", None)
+                st.session_state.pop(f"ed_tracks_{rec['id']}", None)
+                st.rerun()
+            else:
+                st.info("Nenhuma capa encontrada. Cole o endereço da imagem na edição.")
 
         st.markdown(f"**Selo:** {rec.get('label') or '—'}")
         st.markdown(f"**Ano:** {rec.get('year') or '—'}")
