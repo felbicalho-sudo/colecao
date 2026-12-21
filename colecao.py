@@ -4,6 +4,7 @@ import json
 import os
 import re
 import sqlite3
+import time
 from datetime import datetime
 from io import BytesIO
 from typing import Any
@@ -12,6 +13,7 @@ import requests
 import streamlit as st
 from google import genai
 from google.genai import types
+from google.genai.errors import APIError
 from PIL import Image
 
 DB_PATH = os.getenv("VINIL_DB_PATH", "vinil_colecao.db")
@@ -75,6 +77,23 @@ def build_record_key(artist: str, title: str, catalog_number: str = "") -> str:
     base = f"{normalize_text(artist)}::{normalize_text(title)}"
     cat = normalize_text(catalog_number)
     return f"{base}::{cat}" if cat else base
+
+
+def empty_draft(confidence: str = "manual") -> dict[str, Any]:
+    return {
+        "artist": "",
+        "title": "",
+        "year": None,
+        "label": "",
+        "catalog_number": "",
+        "barcode": "",
+        "price_paid": 0.0,
+        "cover_url": "",
+        "tracklist": [],
+        "spotify_album_id": "",
+        "confidence": confidence,
+        "duplicates": [],
+    }
 
 
 def find_duplicates(
@@ -222,7 +241,7 @@ def get_totals() -> tuple[int, float]:
 
 
 # ---------------------------------------------------------------------------
-# Análise de foto com Gemini Multimodal
+# Análise de foto com Gemini Multimodal (retry 503/429 + fallback + resize)
 # ---------------------------------------------------------------------------
 def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
     api_key = os.getenv("GEMINI_API_KEY") or st.secrets.get("GEMINI_API_KEY", "")
@@ -232,8 +251,19 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
         )
 
     client = genai.Client(api_key=api_key)
+
+    prepared = image.convert("RGB")
+    max_w = 1600
+    if prepared.width > max_w:
+        ratio = max_w / prepared.width
+        prepared = prepared.resize(
+            (max_w, int(prepared.height * ratio)),
+            Image.Resampling.LANCZOS,
+        )
+
     buf = BytesIO()
-    image.convert("RGB").save(buf, format="JPEG", quality=90)
+    prepared.save(buf, format="JPEG", quality=85)
+    img_bytes = buf.getvalue()
 
     prompt = """
     Analise esta foto de discos de vinil (lombadas, capas ou rótulos).
@@ -255,21 +285,40 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
     Se algum campo não estiver legível, use "" ou null.
     """
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.1,
-        ),
-    )
+    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    last_error: Exception | None = None
 
-    payload = json.loads(response.text or "{}")
-    records = payload.get("records", [])
-    return records if isinstance(records, list) else []
+    for model_name in models_to_try:
+        for attempt in range(4):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=[
+                        types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"),
+                        prompt,
+                    ],
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    ),
+                )
+                payload = json.loads(response.text or "{}")
+                records = payload.get("records", [])
+                return records if isinstance(records, list) else []
+            except APIError as exc:
+                last_error = exc
+                status = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+                if status in (429, 503) and attempt < 3:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                break
+            except Exception as exc:
+                last_error = exc
+                break
+
+    raise RuntimeError(
+        f"Serviço temporariamente indisponível após retentativas: {last_error}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -293,7 +342,6 @@ def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
         if not releases:
             return result
 
-        # Prefere um release que tenha capa no Cover Art Archive
         selected = releases[0]
         cover_url = ""
         for rel in releases:
@@ -339,7 +387,7 @@ def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Spotify embed helper (via oEmbed público ou ID direto)
+# Spotify embed helper
 # ---------------------------------------------------------------------------
 def resolve_spotify_album_id(artist: str, title: str, existing_id: str = "") -> str:
     if existing_id:
@@ -375,6 +423,8 @@ if "page" not in st.session_state:
     st.session_state.page = "home"
 if "pending_drafts" not in st.session_state:
     st.session_state.pending_drafts = []
+if "analysis_error" not in st.session_state:
+    st.session_state.analysis_error = ""
 
 
 def render_home() -> None:
@@ -415,59 +465,52 @@ def render_cadastro() -> None:
         st.image(img, caption="Imagem enviada", width=420)
 
         if st.button("Analisar foto e identificar discos", type="primary"):
+            st.session_state.analysis_error = ""
             with st.spinner("Analisando imagem e verificando metadados..."):
                 try:
                     detected = analyze_vinyl_photo(img)
                 except Exception as exc:
-                    st.error(f"Falha na análise: {exc}")
+                    st.session_state.analysis_error = str(exc)
                     detected = []
 
-                drafts: list[dict[str, Any]] = []
-                for item in detected:
-                    artist = item.get("artist") or "Artista não identificado"
-                    title = item.get("title") or "Álbum não identificado"
-                    meta = fetch_metadata_and_cover(artist, title)
-                    dups = find_duplicates(
-                        artist,
-                        title,
-                        barcode=item.get("barcode", ""),
-                        catalog_number=item.get("catalog_number", ""),
-                    )
-                    drafts.append(
-                        {
-                            "artist": artist,
-                            "title": title,
-                            "year": item.get("year") or meta.get("year"),
-                            "label": item.get("label") or "",
-                            "catalog_number": item.get("catalog_number") or "",
-                            "barcode": item.get("barcode") or "",
-                            "price_paid": 0.0,
-                            "cover_url": meta.get("cover_url") or "",
-                            "tracklist": meta.get("tracklist") or [],
-                            "spotify_album_id": "",
-                            "confidence": item.get("confidence") or "medium",
-                            "duplicates": dups,
-                        }
-                    )
+                if not st.session_state.analysis_error:
+                    drafts: list[dict[str, Any]] = []
+                    for item in detected:
+                        artist = item.get("artist") or "Artista não identificado"
+                        title = item.get("title") or "Álbum não identificado"
+                        meta = fetch_metadata_and_cover(artist, title)
+                        dups = find_duplicates(
+                            artist,
+                            title,
+                            barcode=item.get("barcode", ""),
+                            catalog_number=item.get("catalog_number", ""),
+                        )
+                        drafts.append(
+                            {
+                                "artist": artist,
+                                "title": title,
+                                "year": item.get("year") or meta.get("year"),
+                                "label": item.get("label") or "",
+                                "catalog_number": item.get("catalog_number") or "",
+                                "barcode": item.get("barcode") or "",
+                                "price_paid": 0.0,
+                                "cover_url": meta.get("cover_url") or "",
+                                "tracklist": meta.get("tracklist") or [],
+                                "spotify_album_id": "",
+                                "confidence": item.get("confidence") or "medium",
+                                "duplicates": dups,
+                            }
+                        )
 
-                st.session_state.pending_drafts = drafts
-                if not drafts:
-                    st.session_state.pending_drafts = [
-                        {
-                            "artist": "",
-                            "title": "",
-                            "year": None,
-                            "label": "",
-                            "catalog_number": "",
-                            "barcode": "",
-                            "price_paid": 0.0,
-                            "cover_url": "",
-                            "tracklist": [],
-                            "spotify_album_id": "",
-                            "confidence": "manual",
-                            "duplicates": [],
-                        }
-                    ]
+                    st.session_state.pending_drafts = drafts or [empty_draft("manual")]
+                    st.rerun()
+
+    if st.session_state.analysis_error:
+        st.error(f"Falha na análise: {st.session_state.analysis_error}")
+        if st.button("Abrir rascunho manual de disco", type="secondary"):
+            st.session_state.pending_drafts.append(empty_draft("manual"))
+            st.session_state.analysis_error = ""
+            st.rerun()
 
     if st.session_state.pending_drafts:
         st.divider()
@@ -479,8 +522,8 @@ def render_cadastro() -> None:
             dups = find_duplicates(
                 draft.get("artist", ""),
                 draft.get("title", ""),
-                draft.get("barcode", ""),
-                draft.get("catalog_number", ""),
+                barcode=draft.get("barcode", ""),
+                catalog_number=draft.get("catalog_number", ""),
             )
 
             with st.expander(
@@ -569,7 +612,10 @@ def render_consulta() -> None:
     total_count, total_spent = get_totals()
     k1, k2 = st.columns(2)
     k1.metric("Total de discos", total_count)
-    k2.metric("Valor total investido", f"R$ {total_spent:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."))
+    k2.metric(
+        "Valor total investido",
+        f"R$ {total_spent:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
+    )
 
     st.divider()
     search = st.text_input("Buscar por artista, álbum, selo ou catálogo")
@@ -586,7 +632,6 @@ def render_consulta() -> None:
     selected_label = st.selectbox("Selecione um disco no menu", list(options.keys()))
     rec = options[selected_label]
 
-    # Layout solicitado: capa (~30% da tela) à esquerda, faixas à direita
     col_cover, col_tracks = st.columns([3, 7], gap="large")
 
     with col_cover:
@@ -670,3 +715,4 @@ elif st.session_state.page == "cadastro":
     render_cadastro()
 else:
     render_consulta()
+
