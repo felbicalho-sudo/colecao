@@ -1,5 +1,8 @@
 # Sistema de gerenciamento de coleção de discos de vinil
 
+# Sistema de gerenciamento de coleção de discos de vinil
+
+import html
 import json
 import os
 import random
@@ -29,6 +32,7 @@ st.set_page_config(
     page_title="Acervo de Vinil",
     page_icon="💿",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
 
@@ -537,6 +541,369 @@ def youtube_embed_url(url: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Estilo visual (somente apresentação — não altera lógica de negócio)
+# ---------------------------------------------------------------------------
+def format_brl(value: float) -> str:
+    return f"R$ {value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def get_ui_snapshot() -> dict[str, Any]:
+    with get_conn() as conn:
+        recent_rows = conn.execute(
+            """
+            SELECT id, artist, title, year, price_paid, cover_url, confidence
+            FROM records
+            WHERE status = 'confirmed'
+            ORDER BY id DESC
+            LIMIT 8
+            """
+        ).fetchall()
+        cover_rows = conn.execute(
+            """
+            SELECT artist, title, cover_url
+            FROM records
+            WHERE status = 'confirmed'
+              AND cover_url IS NOT NULL
+              AND TRIM(cover_url) != ''
+            ORDER BY id DESC
+            LIMIT 32
+            """
+        ).fetchall()
+        ai_count_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM records
+            WHERE status = 'confirmed'
+              AND COALESCE(confidence, '') != 'manual'
+            """
+        ).fetchone()
+
+    total_count, total_spent = get_totals()
+    covers = [
+        {"artist": r["artist"] or "", "title": r["title"] or "", "url": (r["cover_url"] or "").strip()}
+        for r in cover_rows
+        if (r["cover_url"] or "").strip().startswith(("http://", "https://"))
+    ]
+    return {
+        "total_count": total_count,
+        "total_spent": total_spent,
+        "avg_price": (total_spent / total_count) if total_count else 0.0,
+        "ai_count": int(ai_count_row["cnt"]) if ai_count_row else 0,
+        "pending_count": len(st.session_state.get("pending_drafts", [])),
+        "recent": [dict(r) for r in recent_rows],
+        "covers": covers,
+    }
+
+
+def inject_theme_css() -> None:
+    st.markdown(
+        """
+        <style>
+        /* Área principal em fundo branco limpo */
+        .stApp {
+            background-color: #ffffff;
+            color: #111827;
+        }
+        /* Barra lateral esquerda branca */
+        section[data-testid="stSidebar"] {
+            background-color: #ffffff;
+            border-right: 1px solid #e5e7eb;
+        }
+        section[data-testid="stSidebar"] .block-container {
+            padding-top: 1.25rem;
+        }
+        .sidebar-brand {
+            display: flex;
+            align-items: center;
+            gap: 0.7rem;
+            padding: 0.25rem 0 1.1rem 0;
+            border-bottom: 1px solid #f1f5f9;
+            margin-bottom: 1rem;
+        }
+        .sidebar-logo {
+            width: 36px;
+            height: 36px;
+            border-radius: 50%;
+            background: radial-gradient(circle, #ffffff 18%, #111827 20%, #111827 65%, #374151 100%);
+            flex-shrink: 0;
+        }
+        .sidebar-brand-title {
+            font-size: 0.95rem;
+            font-weight: 700;
+            color: #111827;
+            line-height: 1.15;
+            letter-spacing: 0.02em;
+        }
+        .sidebar-brand-sub {
+            font-size: 0.75rem;
+            color: #6b7280;
+        }
+        .sidebar-section-label {
+            font-size: 0.68rem;
+            font-weight: 700;
+            letter-spacing: 0.09em;
+            text-transform: uppercase;
+            color: #9ca3af;
+            margin: 1rem 0 0.4rem 0;
+        }
+        .sidebar-footer {
+            margin-top: 2rem;
+            padding: 0.75rem;
+            border-radius: 10px;
+            background: #f8fafc;
+            border: 1px solid #e5e7eb;
+            font-size: 0.78rem;
+            color: #374151;
+        }
+        .sidebar-footer strong {
+            color: #111827;
+            display: block;
+        }
+        .sidebar-dot {
+            display: inline-block;
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: #10b981;
+            margin-right: 5px;
+        }
+        /* Faixa superior escura com mosaico de capas */
+        .top-mosaic-bar {
+            background: #111315;
+            border-radius: 14px;
+            padding: 0.85rem 1.1rem 1rem 1.1rem;
+            margin-bottom: 1.35rem;
+            box-shadow: 0 6px 20px rgba(17, 24, 39, 0.14);
+            overflow: hidden;
+        }
+        .top-mosaic-meta {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            color: #d1d5db;
+            font-size: 0.7rem;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            margin-bottom: 0.6rem;
+        }
+        .top-mosaic-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
+            gap: 6px;
+        }
+        .top-mosaic-tile {
+            aspect-ratio: 1 / 1;
+            border-radius: 5px;
+            overflow: hidden;
+            background: linear-gradient(135deg, #27272a, #18181b);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+        }
+        .top-mosaic-tile img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+        .top-mosaic-tile--empty {
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: rgba(255, 255, 255, 0.18);
+            font-size: 0.52rem;
+            letter-spacing: 0.08em;
+        }
+        /* Cartões KPI da área principal */
+        .kpi-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 0.9rem;
+            margin: 1rem 0 1.4rem 0;
+        }
+        .kpi-card {
+            background: #ffffff;
+            border: 1px solid #e5e7eb;
+            border-radius: 12px;
+            padding: 1rem 1.1rem;
+            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+        }
+        .kpi-label {
+            font-size: 0.78rem;
+            color: #6b7280;
+            margin-bottom: 0.25rem;
+        }
+        .kpi-value {
+            font-size: 1.45rem;
+            font-weight: 700;
+            color: #111827;
+            line-height: 1.2;
+        }
+        .kpi-sub {
+            font-size: 0.73rem;
+            color: #059669;
+            margin-top: 0.2rem;
+        }
+        .kpi-sub--muted {
+            color: #6b7280;
+        }
+        /* Cartões dos últimos discos */
+        .recent-grid {
+            display: grid;
+            grid-template-columns: repeat(4, minmax(0, 1fr));
+            gap: 0.9rem;
+            margin-top: 0.6rem;
+        }
+        .recent-card {
+            display: flex;
+            align-items: center;
+            gap: 0.75rem;
+            background: #ffffff;
+            border: 1px solid #e5e7eb;
+            border-radius: 12px;
+            padding: 0.65rem;
+        }
+        .recent-cover {
+            width: 56px;
+            height: 56px;
+            border-radius: 7px;
+            overflow: hidden;
+            background: #f3f4f6;
+            flex-shrink: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #9ca3af;
+            font-size: 1.1rem;
+        }
+        .recent-cover img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        .recent-info {
+            min-width: 0;
+        }
+        .recent-title {
+            font-size: 0.84rem;
+            font-weight: 600;
+            color: #111827;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .recent-meta {
+            font-size: 0.74rem;
+            color: #6b7280;
+        }
+        .recent-badge {
+            display: inline-block;
+            margin-top: 0.25rem;
+            padding: 0.1rem 0.45rem;
+            border-radius: 999px;
+            background: #ecfdf5;
+            color: #047857;
+            font-size: 0.68rem;
+            font-weight: 600;
+        }
+        .block-container {
+            padding-top: 1.2rem;
+            padding-bottom: 2rem;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_top_mosaic(snapshot: dict[str, Any]) -> None:
+    covers = snapshot["covers"]
+    if covers:
+        tiles_html = "".join(
+            f'<div class="top-mosaic-tile">'
+            f'<img src="{html.escape(c["url"], quote=True)}" '
+            f'alt="{html.escape(c["artist"])} - {html.escape(c["title"])}" '
+            f'loading="lazy" referrerpolicy="no-referrer" /></div>'
+            for c in covers[:30]
+        )
+    else:
+        tiles_html = "".join(
+            '<div class="top-mosaic-tile top-mosaic-tile--empty">LP</div>'
+            for _ in range(18)
+        )
+
+    st.markdown(
+        f"""
+        <div class="top-mosaic-bar">
+            <div class="top-mosaic-meta">
+                <span>Discos recentemente adicionados &bull; {snapshot["total_count"]} LPs no acervo</span>
+                <span>{len(covers)} capas no mural</span>
+            </div>
+            <div class="top-mosaic-grid">
+                {tiles_html}
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_sidebar(snapshot: dict[str, Any]) -> None:
+    with st.sidebar:
+        st.markdown(
+            """
+            <div class="sidebar-brand">
+                <div class="sidebar-logo"></div>
+                <div>
+                    <div class="sidebar-brand-title">ACERVO DE VINIL</div>
+                    <div class="sidebar-brand-sub">Gestão de Coleção</div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if st.button(
+            "🏠  Painel Principal",
+            type="primary" if st.session_state.page == "home" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.page = "home"
+            st.rerun()
+
+        st.markdown('<div class="sidebar-section-label">Cadastro</div>', unsafe_allow_html=True)
+        if st.button(
+            "📷  Cadastrar por Foto",
+            type="primary" if st.session_state.page == "cadastro" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.page = "cadastro"
+            st.rerun()
+
+        if st.button("➕  Cadastro Manual", use_container_width=True):
+            st.session_state.pending_drafts.append(empty_draft("manual"))
+            st.session_state.page = "cadastro"
+            st.rerun()
+
+        st.markdown('<div class="sidebar-section-label">Consulta</div>', unsafe_allow_html=True)
+        if st.button(
+            "🔍  Consultar Coleção",
+            type="primary" if st.session_state.page == "consulta" else "secondary",
+            use_container_width=True,
+        ):
+            st.session_state.page = "consulta"
+            st.rerun()
+
+        st.markdown(
+            f"""
+            <div class="sidebar-footer">
+                <strong>Coleção de {snapshot["total_count"]} Discos</strong>
+                <span class="sidebar-dot"></span>Banco de Dados Ativo
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+# ---------------------------------------------------------------------------
 # Navegação (Landing Page + Páginas)
 # ---------------------------------------------------------------------------
 init_db()
@@ -549,24 +916,88 @@ if "analysis_error" not in st.session_state:
     st.session_state.analysis_error = ""
 
 
-def render_home() -> None:
-    st.title("💿 Catálogo de Discos de Vinil")
-    st.write("Selecione uma opção para iniciar:")
+def render_home(snapshot: dict[str, Any]) -> None:
+    st.markdown("## Olá! Gerencie seus discos de vinil")
+    st.caption("Sistema inteligente de catalogação e controle financeiro")
+
+    ai_pct = (snapshot["ai_count"] / snapshot["total_count"] * 100.0) if snapshot["total_count"] else 0.0
+    st.markdown(
+        f"""
+        <div class="kpi-grid">
+            <div class="kpi-card">
+                <div class="kpi-label">Total de Discos</div>
+                <div class="kpi-value">{snapshot["total_count"]} LPs</div>
+                <div class="kpi-sub">Acervo confirmado</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Valor Investido</div>
+                <div class="kpi-value">{format_brl(snapshot["total_spent"])}</div>
+                <div class="kpi-sub kpi-sub--muted">Média de {format_brl(snapshot["avg_price"])} / disco</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Cadastrados via IA</div>
+                <div class="kpi-value">{snapshot["ai_count"]} discos</div>
+                <div class="kpi-sub kpi-sub--muted">{ai_pct:.1f}% por foto</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Pendentes de Revisão</div>
+                <div class="kpi-value">{snapshot["pending_count"]} rascunhos</div>
+                <div class="kpi-sub kpi-sub--muted">Aguardando confirmação</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
     col1, col2 = st.columns(2, gap="large")
     with col1:
-        st.subheader("Cadastrar Discos")
-        st.caption("Envie uma foto, valide duplicidades, ajuste campos e informe o valor pago.")
-        if st.button("Ir para Cadastro", type="primary", use_container_width=True):
-            st.session_state.page = "cadastro"
-            st.rerun()
+        with st.container(border=True):
+            st.subheader("Novo Cadastro por Foto")
+            st.caption("Envie uma foto, valide duplicidades, ajuste campos e informe o valor pago.")
+            if st.button("Ir para Cadastro", type="primary", use_container_width=True):
+                st.session_state.page = "cadastro"
+                st.rerun()
 
     with col2:
-        st.subheader("Consultar Base de Dados")
-        st.caption("Dashboard com totais, busca por menu, capa, faixas e player do YouTube.")
-        if st.button("Ir para Consulta", use_container_width=True):
-            st.session_state.page = "consulta"
-            st.rerun()
+        with st.container(border=True):
+            st.subheader("Busca Rápida na Coleção")
+            st.caption("Dashboard com totais, busca por menu, capa, faixas e player do YouTube.")
+            if st.button("Ir para Consulta", use_container_width=True):
+                st.session_state.page = "consulta"
+                st.rerun()
+
+    st.markdown("### Últimos Discos Adicionados")
+    recent = snapshot["recent"][:4]
+    if recent:
+        cards_html = []
+        for r in recent:
+            cover_url = (r.get("cover_url") or "").strip()
+            cover_html = (
+                f'<img src="{html.escape(cover_url, quote=True)}" alt="" loading="lazy" referrerpolicy="no-referrer" />'
+                if cover_url.startswith(("http://", "https://"))
+                else "💿"
+            )
+            title_line = f"{r['artist']} — {r['title']}"
+            year_txt = str(r.get("year") or "s/d")
+            price_txt = format_brl(float(r.get("price_paid") or 0.0))
+            cards_html.append(
+                f"""
+                <div class="recent-card">
+                    <div class="recent-cover">{cover_html}</div>
+                    <div class="recent-info">
+                        <div class="recent-title">{html.escape(title_line)}</div>
+                        <div class="recent-meta">{html.escape(year_txt)} &bull; {html.escape(price_txt)}</div>
+                        <span class="recent-badge">Confirmado</span>
+                    </div>
+                </div>
+                """
+            )
+        st.markdown(
+            f'<div class="recent-grid">{"".join(cards_html)}</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.info("Nenhum disco cadastrado ainda. Clique em 'Ir para Cadastro' para começar.")
 
 
 def render_cadastro() -> None:
@@ -863,11 +1294,14 @@ def render_consulta() -> None:
             st.rerun()
 
 
+inject_theme_css()
+ui_snapshot = get_ui_snapshot()
+render_sidebar(ui_snapshot)
+render_top_mosaic(ui_snapshot)
+
 if st.session_state.page == "home":
-    render_home()
+    render_home(ui_snapshot)
 elif st.session_state.page == "cadastro":
     render_cadastro()
 else:
     render_consulta()
-
-
