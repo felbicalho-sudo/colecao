@@ -285,7 +285,15 @@ def analyze_vinyl_photo(image: Image.Image) -> list[dict[str, Any]]:
     Se algum campo não estiver legível, use "" ou null.
     """
 
-    models_to_try = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+    preferred = (
+        os.getenv("GEMINI_MODEL")
+        or st.secrets.get("GEMINI_MODEL", "")
+    ).strip()
+    models_to_try = [
+        m for m in [preferred, "gemini-3.5-flash-lite", "gemini-2.5-flash"] if m
+    ]
+    models_to_try = list(dict.fromkeys(models_to_try))
+
     last_error: Exception | None = None
 
     for model_name in models_to_try:
@@ -715,4 +723,5 @@ elif st.session_state.page == "cadastro":
     render_cadastro()
 else:
     render_consulta()
+
 
