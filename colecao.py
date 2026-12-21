@@ -56,7 +56,7 @@ def init_db() -> None:
                 price_paid REAL DEFAULT 0.0,
                 cover_url TEXT,
                 tracklist_json TEXT DEFAULT '[]',
-                spotify_album_id TEXT,
+                youtube_url TEXT,
                 status TEXT DEFAULT 'confirmed',
                 confidence TEXT DEFAULT 'medium',
                 created_at TEXT NOT NULL,
@@ -64,6 +64,9 @@ def init_db() -> None:
             )
             """
         )
+        columns = [row["name"] for row in conn.execute("PRAGMA table_info(records)")]
+        if "youtube_url" not in columns:
+            conn.execute("ALTER TABLE records ADD COLUMN youtube_url TEXT DEFAULT ''")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_norm_key ON records (normalized_key)"
         )
@@ -97,7 +100,7 @@ def empty_draft(confidence: str = "manual") -> dict[str, Any]:
         "price_paid": 0.0,
         "cover_url": "",
         "tracklist": [],
-        "spotify_album_id": "",
+        "youtube_url": "",
         "confidence": confidence,
         "duplicates": [],
     }
@@ -155,7 +158,7 @@ def insert_record(data: dict[str, Any]) -> int:
             """
             INSERT INTO records (
                 artist, title, normalized_key, year, label, catalog_number,
-                barcode, price_paid, cover_url, tracklist_json, spotify_album_id,
+                barcode, price_paid, cover_url, tracklist_json, youtube_url,
                 status, confidence, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
@@ -170,7 +173,7 @@ def insert_record(data: dict[str, Any]) -> int:
                 float(data.get("price_paid") or 0.0),
                 (data.get("cover_url") or "").strip(),
                 tracklist_json,
-                (data.get("spotify_album_id") or "").strip(),
+                (data.get("youtube_url") or "").strip(),
                 data.get("status", "confirmed"),
                 data.get("confidence", "medium"),
                 now,
@@ -194,7 +197,7 @@ def update_record(record_id: int, data: dict[str, Any]) -> None:
             UPDATE records
             SET artist = ?, title = ?, normalized_key = ?, year = ?, label = ?,
                 catalog_number = ?, barcode = ?, price_paid = ?, cover_url = ?,
-                tracklist_json = ?, spotify_album_id = ?, updated_at = ?
+                tracklist_json = ?, youtube_url = ?, updated_at = ?
             WHERE id = ?
             """,
             (
@@ -208,7 +211,7 @@ def update_record(record_id: int, data: dict[str, Any]) -> None:
                 float(data.get("price_paid") or 0.0),
                 (data.get("cover_url") or "").strip(),
                 tracklist_json,
-                (data.get("spotify_album_id") or "").strip(),
+                (data.get("youtube_url") or "").strip(),
                 now,
                 record_id,
             ),
@@ -407,31 +410,62 @@ def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Spotify embed helper
+# Player do YouTube
 # ---------------------------------------------------------------------------
-def resolve_spotify_album_id(artist: str, title: str, existing_id: str = "") -> str:
-    if existing_id:
-        match = re.search(r"album/([a-zA-Z0-9]+)", existing_id)
-        return match.group(1) if match else existing_id.strip()
-
-    token = os.getenv("SPOTIFY_ACCESS_TOKEN") or st.secrets.get("SPOTIFY_ACCESS_TOKEN", "")
-    if not token:
+def get_secret(name: str) -> str:
+    value = os.getenv(name)
+    if value:
+        return value.strip()
+    try:
+        return str(st.secrets.get(name, "")).strip()
+    except FileNotFoundError:
         return ""
 
-    try:
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def search_youtube(artist: str, title: str, api_key: str) -> str:
+    # Procura primeiro uma playlist do álbum; depois, um vídeo completo.
+    for kind, query in (("playlist", "album"), ("video", "full album")):
         resp = requests.get(
-            "https://api.spotify.com/v1/search",
-            headers={"Authorization": f"Bearer {token}"},
-            params={"q": f"album:{title} artist:{artist}", "type": "album", "limit": 1},
+            "https://www.googleapis.com/youtube/v3/search",
+            params={
+                "part": "snippet",
+                "q": f"{artist} {title} {query}",
+                "type": kind,
+                "maxResults": 1,
+            },
+            headers={"X-goog-api-key": api_key},
             timeout=8,
         )
-        if resp.status_code == 200:
-            items = resp.json().get("albums", {}).get("items", [])
-            if items:
-                return items[0]["id"]
-    except Exception:
-        pass
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+        if items:
+            found = items[0]["id"]
+            if kind == "playlist":
+                return f"https://www.youtube.com/playlist?list={found['playlistId']}"
+            return f"https://www.youtube.com/watch?v={found['videoId']}"
     return ""
+
+
+def resolve_youtube_url(artist: str, title: str, existing: str = "") -> str:
+    if existing.strip():
+        return existing.strip()
+    api_key = get_secret("YOUTUBE_API_KEY")
+    if not api_key:
+        return ""
+    try:
+        return search_youtube(artist, title, api_key)
+    except (requests.RequestException, KeyError, ValueError):
+        st.toast("Não foi possível consultar o YouTube agora.")
+        return ""
+
+
+def youtube_embed_url(url: str) -> str:
+    playlist = re.search(r"[?&]list=([\w-]+)", url)
+    if playlist:
+        return f"https://www.youtube.com/embed/videoseries?list={playlist.group(1)}"
+    video = re.search(r"(?:v=|youtu\.be/|embed/|shorts/)([\w-]{11})", url)
+    return f"https://www.youtube.com/embed/{video.group(1)}" if video else ""
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +495,7 @@ def render_home() -> None:
 
     with col2:
         st.subheader("Consultar Base de Dados")
-        st.caption("Dashboard com totais, busca por menu, capa, faixas e player do Spotify.")
+        st.caption("Dashboard com totais, busca por menu, capa, faixas e player do YouTube.")
         if st.button("Ir para Consulta", use_container_width=True):
             st.session_state.page = "consulta"
             st.rerun()
@@ -517,7 +551,7 @@ def render_cadastro() -> None:
                                 "price_paid": 0.0,
                                 "cover_url": meta.get("cover_url") or "",
                                 "tracklist": meta.get("tracklist") or [],
-                                "spotify_album_id": "",
+                                "youtube_url": "",
                                 "confidence": item.get("confidence") or "medium",
                                 "duplicates": dups,
                             }
@@ -582,9 +616,9 @@ def render_cadastro() -> None:
                 cat = c6.text_input("Nº de catálogo", value=draft.get("catalog_number", ""), key=f"cat_{uid}")
                 barcode = c7.text_input("Código de barras", value=draft.get("barcode", ""), key=f"bar_{uid}")
 
-                spotify_ref = st.text_input(
-                    "ID ou URL do álbum no Spotify (opcional)",
-                    value=draft.get("spotify_album_id", ""),
+                youtube_ref = st.text_input(
+                    "Link do álbum no YouTube (opcional)",
+                    value=draft.get("youtube_url", ""),
                     key=f"sp_{uid}",
                 )
 
@@ -594,7 +628,7 @@ def render_cadastro() -> None:
                         st.error("Informe ao menos artista e título.")
                     else:
                         meta = fetch_metadata_and_cover(artist, title)
-                        sp_id = resolve_spotify_album_id(artist, title, spotify_ref)
+                        yt_link = resolve_youtube_url(artist, title, youtube_ref)
                         insert_record(
                             {
                                 "artist": artist,
@@ -606,7 +640,7 @@ def render_cadastro() -> None:
                                 "price_paid": price_paid,
                                 "cover_url": draft.get("cover_url") or meta.get("cover_url", ""),
                                 "tracklist": draft.get("tracklist") or meta.get("tracklist", []),
-                                "spotify_album_id": sp_id,
+                                "youtube_url": yt_link,
                                 "confidence": draft.get("confidence", "manual"),
                             }
                         )
@@ -681,14 +715,23 @@ def render_consulta() -> None:
         else:
             st.caption("Tracklist não disponível para este registro.")
 
-        st.subheader("Ouvir no Spotify")
-        sp_id = (rec.get("spotify_album_id") or "").strip()
-        if sp_id:
-            embed_url = f"https://open.spotify.com/embed/album/{sp_id}"
-            st.components.v1.iframe(embed_url, height=352)
+        st.subheader("Ouvir no YouTube")
+        yt_link = (rec.get("youtube_url") or "").strip()
+        if not yt_link:
+            # Completa discos já cadastrados sem o álbum vinculado
+            yt_link = resolve_youtube_url(rec["artist"], rec["title"])
+            if yt_link:
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE records SET youtube_url = ? WHERE id = ?",
+                        (yt_link, rec["id"]),
+                    )
+        embed_url = youtube_embed_url(yt_link)
+        if embed_url:
+            st.components.v1.iframe(embed_url, height=400)
         else:
             st.caption(
-                "Sem ID de álbum do Spotify vinculado. Configure SPOTIFY_ACCESS_TOKEN ou informe o link/ID do álbum na edição."
+                "Álbum não localizado no YouTube. Confira a chave de acesso ou informe o link na edição."
             )
 
     with st.expander("Editar dados ou valor pago deste disco"):
@@ -702,7 +745,7 @@ def render_consulta() -> None:
             key=f"ed_price_{rec['id']}",
         )
         new_cover = st.text_input("URL da capa", value=rec.get("cover_url") or "", key=f"ed_cov_{rec['id']}")
-        new_sp = st.text_input("ID ou URL Spotify", value=rec.get("spotify_album_id") or "", key=f"ed_sp_{rec['id']}")
+        new_yt = st.text_input("Link do YouTube", value=rec.get("youtube_url") or "", key=f"ed_sp_{rec['id']}")
         tracks_text = st.text_area(
             "Faixas (uma por linha)",
             value="\n".join(tracks),
@@ -712,7 +755,7 @@ def render_consulta() -> None:
 
         if st.button("Salvar alterações"):
             updated_tracks = [line.strip() for line in tracks_text.splitlines() if line.strip()]
-            sp_clean = resolve_spotify_album_id(new_artist, new_title, new_sp)
+            yt_clean = resolve_youtube_url(new_artist, new_title, new_yt)
             update_record(
                 rec["id"],
                 {
@@ -725,7 +768,7 @@ def render_consulta() -> None:
                     "price_paid": new_price,
                     "cover_url": new_cover,
                     "tracklist": updated_tracks,
-                    "spotify_album_id": sp_clean,
+                    "youtube_url": yt_clean,
                 },
             )
             st.success("Registro atualizado.")
