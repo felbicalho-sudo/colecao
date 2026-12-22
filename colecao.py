@@ -753,14 +753,14 @@ def inject_theme_css() -> None:
             background: #10b981;
             margin-right: 5px;
         }
-        /* Faixa superior com mosaico de capas (fundo transparente/branco) */
+        /* Faixa superior com mosaico de capas (fundo transparente/branco, sem corte) */
         .top-mosaic-bar {
             background: transparent;
             border-radius: 14px;
-            padding: 0.4rem 0 0.85rem 0;
+            padding: 0.5rem 0 1rem 0;
             margin-bottom: 1.1rem;
             box-shadow: none;
-            overflow: hidden;
+            overflow: visible;
         }
         .top-mosaic-meta {
             display: flex;
@@ -774,20 +774,25 @@ def inject_theme_css() -> None:
         }
         .top-mosaic-grid {
             display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(56px, 1fr));
-            gap: 6px;
+            grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+            gap: 10px;
         }
         .top-mosaic-tile {
             aspect-ratio: 1 / 1;
-            border-radius: 5px;
+            min-height: 96px;
+            border-radius: 8px;
             overflow: hidden;
             background: #f3f4f6;
             border: 1px solid #e5e7eb;
+            display: flex;
+            align-items: center;
+            justify-content: center;
         }
         .top-mosaic-tile img {
             width: 100%;
             height: 100%;
-            object-fit: cover;
+            object-fit: contain;
+            padding: 2px;
             display: block;
         }
         .top-mosaic-tile--empty {
@@ -795,7 +800,7 @@ def inject_theme_css() -> None:
             align-items: center;
             justify-content: center;
             color: #9ca3af;
-            font-size: 0.52rem;
+            font-size: 0.65rem;
             letter-spacing: 0.08em;
         }
         /* Cartões KPI da área principal */
@@ -854,7 +859,7 @@ def render_top_mosaic(snapshot: dict[str, Any]) -> None:
     else:
         tiles_html = "".join(
             '<div class="top-mosaic-tile top-mosaic-tile--empty">LP</div>'
-            for _ in range(18)
+            for _ in range(12)
         )
 
     st.markdown(
