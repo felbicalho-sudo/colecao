@@ -753,20 +753,20 @@ def inject_theme_css() -> None:
             background: #10b981;
             margin-right: 5px;
         }
-        /* Faixa superior escura com mosaico de capas */
+        /* Faixa superior com mosaico de capas (fundo transparente/branco) */
         .top-mosaic-bar {
-            background: #111315;
+            background: transparent;
             border-radius: 14px;
-            padding: 0.85rem 1.1rem 1rem 1.1rem;
-            margin-bottom: 1.35rem;
-            box-shadow: 0 6px 20px rgba(17, 24, 39, 0.14);
+            padding: 0.4rem 0 0.85rem 0;
+            margin-bottom: 1.1rem;
+            box-shadow: none;
             overflow: hidden;
         }
         .top-mosaic-meta {
             display: flex;
             justify-content: flex-end;
             align-items: center;
-            color: #d1d5db;
+            color: #6b7280;
             font-size: 0.7rem;
             letter-spacing: 0.06em;
             text-transform: uppercase;
@@ -781,8 +781,8 @@ def inject_theme_css() -> None:
             aspect-ratio: 1 / 1;
             border-radius: 5px;
             overflow: hidden;
-            background: linear-gradient(135deg, #27272a, #18181b);
-            border: 1px solid rgba(255, 255, 255, 0.08);
+            background: #f3f4f6;
+            border: 1px solid #e5e7eb;
         }
         .top-mosaic-tile img {
             width: 100%;
@@ -794,7 +794,7 @@ def inject_theme_css() -> None:
             display: flex;
             align-items: center;
             justify-content: center;
-            color: rgba(255, 255, 255, 0.18);
+            color: #9ca3af;
             font-size: 0.52rem;
             letter-spacing: 0.08em;
         }
@@ -860,9 +860,6 @@ def render_top_mosaic(snapshot: dict[str, Any]) -> None:
     st.markdown(
         f"""
         <div class="top-mosaic-bar">
-            <div class="top-mosaic-meta">
-                <span>{len(covers)} capas no mural</span>
-            </div>
             <div class="top-mosaic-grid">
                 {tiles_html}
             </div>
