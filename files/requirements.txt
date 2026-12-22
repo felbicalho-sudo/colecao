@@ -1,0 +1,4 @@
+streamlit>=1.56
+google-genai
+requests
+pillow
