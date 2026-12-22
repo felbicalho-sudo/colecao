@@ -491,7 +491,7 @@ def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Player do YouTube + Links de Streaming
+# Player do YouTube
 # ---------------------------------------------------------------------------
 def get_secret(name: str) -> str:
     value = os.getenv(name)
@@ -503,100 +503,28 @@ def get_secret(name: str) -> str:
         return ""
 
 
-def _parse_iso_duration_seconds(duration: str) -> int:
-    match = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", duration or "")
-    if not match:
-        return 0
-    hours = int(match.group(1) or 0)
-    minutes = int(match.group(2) or 0)
-    seconds = int(match.group(3) or 0)
-    return hours * 3600 + minutes * 60 + seconds
-
-
 @st.cache_data(ttl=86400, show_spinner=False)
 def search_youtube(artist: str, title: str, api_key: str) -> str:
-    headers = {"X-goog-api-key": api_key}
-
-    # 1) Tenta playlists e escolhe a que realmente tem várias faixas (evita playlist com 1 vídeo)
-    resp_pl = requests.get(
-        "https://www.googleapis.com/youtube/v3/search",
-        params={
-            "part": "snippet",
-            "q": f"{artist} {title} full album",
-            "type": "playlist",
-            "maxResults": 5,
-        },
-        headers=headers,
-        timeout=8,
-    )
-    resp_pl.raise_for_status()
-    pl_items = resp_pl.json().get("items", [])
-    pl_ids = [
-        item["id"]["playlistId"]
-        for item in pl_items
-        if item.get("id", {}).get("playlistId")
-    ]
-    if pl_ids:
-        pl_details = requests.get(
-            "https://www.googleapis.com/youtube/v3/playlists",
+    # Procura primeiro uma playlist do álbum; depois, um vídeo completo.
+    for kind, query in (("playlist", "album"), ("video", "full album")):
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/search",
             params={
-                "part": "contentDetails,snippet",
-                "id": ",".join(pl_ids),
+                "part": "snippet",
+                "q": f"{artist} {title} {query}",
+                "type": kind,
+                "maxResults": 1,
             },
-            headers=headers,
+            headers={"X-goog-api-key": api_key},
             timeout=8,
         )
-        pl_details.raise_for_status()
-        best_pl_id = ""
-        best_count = 0
-        for pl in pl_details.json().get("items", []):
-            item_count = int(pl.get("contentDetails", {}).get("itemCount") or 0)
-            if item_count >= 4 and item_count > best_count:
-                best_count = item_count
-                best_pl_id = pl["id"]
-        if best_pl_id:
-            return f"https://www.youtube.com/playlist?list={best_pl_id}"
-
-    # 2) Fallback: procura um vídeo de álbum completo (duração >= 20 minutos)
-    resp_vid = requests.get(
-        "https://www.googleapis.com/youtube/v3/search",
-        params={
-            "part": "snippet",
-            "q": f"{artist} {title} full album",
-            "type": "video",
-            "videoDuration": "long",
-            "maxResults": 5,
-        },
-        headers=headers,
-        timeout=8,
-    )
-    resp_vid.raise_for_status()
-    vid_items = resp_vid.json().get("items", [])
-    vid_ids = [
-        item["id"]["videoId"]
-        for item in vid_items
-        if item.get("id", {}).get("videoId")
-    ]
-    if vid_ids:
-        vid_details = requests.get(
-            "https://www.googleapis.com/youtube/v3/videos",
-            params={
-                "part": "contentDetails,snippet",
-                "id": ",".join(vid_ids),
-            },
-            headers=headers,
-            timeout=8,
-        )
-        vid_details.raise_for_status()
-        for vid in vid_details.json().get("items", []):
-            secs = _parse_iso_duration_seconds(
-                vid.get("contentDetails", {}).get("duration", "")
-            )
-            if secs >= 1200:
-                return f"https://www.youtube.com/watch?v={vid['id']}"
-        # Se nenhum passou de 20 min, retorna o primeiro vídeo longo encontrado
-        return f"https://www.youtube.com/watch?v={vid_ids[0]}"
-
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+        if items:
+            found = items[0]["id"]
+            if kind == "playlist":
+                return f"https://www.youtube.com/playlist?list={found['playlistId']}"
+            return f"https://www.youtube.com/watch?v={found['videoId']}"
     return ""
 
 
@@ -1056,20 +984,6 @@ def render_consulta() -> None:
             st.caption(
                 "Álbum não localizado no YouTube. Confira a chave de acesso ou informe o link na edição."
             )
-
-        if st.button("Buscar álbum completo no YouTube", key=f"yt_refresh_{rec['id']}"):
-            search_youtube.clear()
-            new_yt = resolve_youtube_url(rec["artist"], rec["title"])
-            if new_yt:
-                with get_conn() as conn:
-                    conn.execute(
-                        "UPDATE records SET youtube_url = ? WHERE id = ?",
-                        (new_yt, rec["id"]),
-                    )
-                st.session_state.pop(f"ed_sp_{rec['id']}", None)
-                st.rerun()
-            else:
-                st.info("Não foi encontrada uma playlist ou vídeo completo para este álbum.")
 
         st.subheader("Onde ouvir o álbum completo")
         links = build_streaming_links(rec["artist"], rec["title"])
