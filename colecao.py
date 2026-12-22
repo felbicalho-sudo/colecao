@@ -580,14 +580,14 @@ h1, h2, h3 { font-family: 'Playfair Display', serif !important; }
     transition: transform .2s;
 }
 .st-key-btn_cadastro button:hover, .st-key-btn_consulta button:hover { transform: translateY(-3px); }
-.hero-eyebrow { font-size: .8rem; letter-spacing: 3px; text-transform: uppercase; color: #14110F; font-weight: 600; }
+.hero-eyebrow { font-size: .8rem; letter-spacing: 3px; text-transform: uppercase; color: #14110F !important; font-weight: 600; }
 .hero-title { font-family: 'Playfair Display', serif; font-weight: 700; font-size: clamp(2.4rem, 4.6vw, 4.2rem);
-              line-height: 1.05; margin: .6rem 0 0; color: #14110F; }
-.hero-text { font-size: 1.12rem; line-height: 1.6; color: #14110F; max-width: 33rem; margin: 1.2rem 0 2rem; }
+              line-height: 1.05; margin: .6rem 0 0; color: #14110F !important; }
+.hero-text { font-size: 1.12rem; line-height: 1.6; color: #14110F !important; max-width: 33rem; margin: 1.2rem 0 2rem; }
 .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 1.5rem; }
-.brand span { font-family: 'Playfair Display', serif; font-size: 1.4rem; font-weight: 700; color: #14110F; }
+.brand span { font-family: 'Playfair Display', serif; font-size: 1.4rem; font-weight: 700; color: #14110F !important; }
 .features { display: flex; flex-wrap: wrap; gap: 14px 44px; margin-top: 1.5rem; padding-top: 1.4rem;
-            border-top: 1px solid #D9CFC0; color: #14110F; font-size: .95rem; }
+            border-top: 1px solid #D9CFC0; color: #14110F !important; font-size: .95rem; }
 .features i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #E8A33D; margin-right: 10px; }
 .streaming-logo { display: flex; justify-content: center; align-items: center; height: 76px;
                   background: #FFFFFF; border: 1px solid #E4DBCD; border-radius: 16px; margin-bottom: 8px; }
@@ -705,6 +705,7 @@ def render_streaming_links(artist: str, title: str) -> None:
             )
             st.link_button(name, url.format(q=query), width="stretch")
 
+
 def show_html(content: str, height: int) -> None:
     # Usa st.iframe nas versões novas do Streamlit e o método antigo nas anteriores.
     if hasattr(st, "iframe"):
@@ -755,6 +756,7 @@ def render_home() -> None:
         show_html(HERO_VISUAL.replace("__DATA__", data), height=600)
 
     st.markdown(FEATURES, unsafe_allow_html=True)
+    st.caption("Versão do layout: 22/12/2026, textos em preto")
 
 
 def render_cadastro() -> None:
