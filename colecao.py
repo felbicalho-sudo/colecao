@@ -808,7 +808,10 @@ def render_cadastro() -> None:
             uid = draft.get("uid", idx)
 
             with st.expander(
-                f"Disco #{idx + 1}: {draft.get('artist') or 'Sem artista'} — {draft.get('title') or 'Sem título'}",
+                f"Disco #{idx + 1}: {draft.get('artist') or 'Sem artista'} — "
+                f"{draft.get('title') or 'Sem título'}"
+                + (f" ({draft['year']})" if draft.get("year") else "")
+                + (" · possível duplicidade" if dups else ""),
                 expanded=True,
             ):
                 if dups:
