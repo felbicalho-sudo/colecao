@@ -1,6 +1,5 @@
 # Sistema de gerenciamento de coleção de discos de vinil
 
-import html
 import json
 import os
 import random
@@ -12,7 +11,6 @@ import uuid
 from datetime import datetime
 from io import BytesIO
 from typing import Any
-from urllib.parse import quote, quote_plus
 
 import requests
 import streamlit as st
@@ -28,10 +26,9 @@ FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flas
 TRANSIENT_CODES = (429, 500, 502, 503, 504)
 
 st.set_page_config(
-    page_title="Coleção de Discos do Dimas Bicalho",
+    page_title="Acervo de Vinil",
     page_icon="💿",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
 
@@ -252,6 +249,20 @@ def get_totals() -> tuple[int, float]:
             """
         ).fetchone()
     return int(row["total_count"]), float(row["total_spent"])
+
+
+def latest_covers(limit: int = 12) -> list[dict[str, str]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT artist, title, cover_url FROM records
+            WHERE status = 'confirmed' AND COALESCE(cover_url, '') != ''
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [{"a": r["artist"], "t": r["title"], "u": r["cover_url"]} for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -481,7 +492,7 @@ def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Player do YouTube + Links de Streaming
+# Player do YouTube
 # ---------------------------------------------------------------------------
 def get_secret(name: str) -> str:
     value = os.getenv(name)
@@ -493,100 +504,28 @@ def get_secret(name: str) -> str:
         return ""
 
 
-def _parse_iso_duration_seconds(duration: str) -> int:
-    match = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", duration or "")
-    if not match:
-        return 0
-    hours = int(match.group(1) or 0)
-    minutes = int(match.group(2) or 0)
-    seconds = int(match.group(3) or 0)
-    return hours * 3600 + minutes * 60 + seconds
-
-
 @st.cache_data(ttl=86400, show_spinner=False)
 def search_youtube(artist: str, title: str, api_key: str) -> str:
-    headers = {"X-goog-api-key": api_key}
-
-    # 1) Tenta playlists e escolhe a que realmente tem várias faixas (evita playlist com 1 vídeo)
-    resp_pl = requests.get(
-        "https://www.googleapis.com/youtube/v3/search",
-        params={
-            "part": "snippet",
-            "q": f"{artist} {title} full album",
-            "type": "playlist",
-            "maxResults": 5,
-        },
-        headers=headers,
-        timeout=8,
-    )
-    resp_pl.raise_for_status()
-    pl_items = resp_pl.json().get("items", [])
-    pl_ids = [
-        item["id"]["playlistId"]
-        for item in pl_items
-        if item.get("id", {}).get("playlistId")
-    ]
-    if pl_ids:
-        pl_details = requests.get(
-            "https://www.googleapis.com/youtube/v3/playlists",
+    # Procura primeiro uma playlist do álbum; depois, um vídeo completo.
+    for kind, query in (("playlist", "album"), ("video", "full album")):
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/search",
             params={
-                "part": "contentDetails,snippet",
-                "id": ",".join(pl_ids),
+                "part": "snippet",
+                "q": f"{artist} {title} {query}",
+                "type": kind,
+                "maxResults": 1,
             },
-            headers=headers,
+            headers={"X-goog-api-key": api_key},
             timeout=8,
         )
-        pl_details.raise_for_status()
-        best_pl_id = ""
-        best_count = 0
-        for pl in pl_details.json().get("items", []):
-            item_count = int(pl.get("contentDetails", {}).get("itemCount") or 0)
-            if item_count >= 4 and item_count > best_count:
-                best_count = item_count
-                best_pl_id = pl["id"]
-        if best_pl_id:
-            return f"https://www.youtube.com/playlist?list={best_pl_id}"
-
-    # 2) Fallback: procura um vídeo de álbum completo (duração >= 20 minutos)
-    resp_vid = requests.get(
-        "https://www.googleapis.com/youtube/v3/search",
-        params={
-            "part": "snippet",
-            "q": f"{artist} {title} full album",
-            "type": "video",
-            "videoDuration": "long",
-            "maxResults": 5,
-        },
-        headers=headers,
-        timeout=8,
-    )
-    resp_vid.raise_for_status()
-    vid_items = resp_vid.json().get("items", [])
-    vid_ids = [
-        item["id"]["videoId"]
-        for item in vid_items
-        if item.get("id", {}).get("videoId")
-    ]
-    if vid_ids:
-        vid_details = requests.get(
-            "https://www.googleapis.com/youtube/v3/videos",
-            params={
-                "part": "contentDetails,snippet",
-                "id": ",".join(vid_ids),
-            },
-            headers=headers,
-            timeout=8,
-        )
-        vid_details.raise_for_status()
-        for vid in vid_details.json().get("items", []):
-            secs = _parse_iso_duration_seconds(
-                vid.get("contentDetails", {}).get("duration", "")
-            )
-            if secs >= 1200:
-                return f"https://www.youtube.com/watch?v={vid['id']}"
-        # Se nenhum passou de 20 min, retorna o primeiro vídeo longo encontrado
-        return f"https://www.youtube.com/watch?v={vid_ids[0]}"
-
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+        if items:
+            found = items[0]["id"]
+            if kind == "playlist":
+                return f"https://www.youtube.com/playlist?list={found['playlistId']}"
+            return f"https://www.youtube.com/watch?v={found['videoId']}"
     return ""
 
 
@@ -611,326 +550,6 @@ def youtube_embed_url(url: str) -> str:
     return f"https://www.youtube.com/embed/{video.group(1)}" if video else ""
 
 
-def build_streaming_links(artist: str, title: str) -> dict[str, str]:
-    query = f"{artist or ''} {title or ''}".strip()
-    yt_music_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
-    spotify_url = f"https://open.spotify.com/search/{quote(query)}"
-    deezer_url = f"https://www.deezer.com/search/{quote(query)}"
-
-    try:
-        results = get_json(
-            "https://api.deezer.com/search/album", params={"q": query}
-        ).get("data", [])
-        for item in results:
-            name = f"{item.get('artist', {}).get('name', '')} {item.get('title', '')}"
-            if item.get("link") and same_album(artist, title, name):
-                deezer_url = item["link"]
-                break
-    except (requests.RequestException, KeyError, ValueError):
-        pass
-
-    return {
-        "YouTube Music": yt_music_url,
-        "Spotify": spotify_url,
-        "Deezer": deezer_url,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Estilo visual (somente apresentação — não altera lógica de negócio)
-# ---------------------------------------------------------------------------
-def format_brl(value: float) -> str:
-    return f"R$ {value:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
-
-
-def get_ui_snapshot() -> dict[str, Any]:
-    with get_conn() as conn:
-        cover_rows = conn.execute(
-            """
-            SELECT artist, title, cover_url
-            FROM records
-            WHERE status = 'confirmed'
-              AND cover_url IS NOT NULL
-              AND TRIM(cover_url) != ''
-            ORDER BY id DESC
-            LIMIT 32
-            """
-        ).fetchall()
-        ai_count_row = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt
-            FROM records
-            WHERE status = 'confirmed'
-              AND COALESCE(confidence, '') != 'manual'
-            """
-        ).fetchone()
-
-    total_count, total_spent = get_totals()
-    covers = [
-        {"artist": r["artist"] or "", "title": r["title"] or "", "url": (r["cover_url"] or "").strip()}
-        for r in cover_rows
-        if (r["cover_url"] or "").strip().startswith(("http://", "https://"))
-    ]
-    return {
-        "total_count": total_count,
-        "total_spent": total_spent,
-        "avg_price": (total_spent / total_count) if total_count else 0.0,
-        "ai_count": int(ai_count_row["cnt"]) if ai_count_row else 0,
-        "pending_count": len(st.session_state.get("pending_drafts", [])),
-        "covers": covers,
-    }
-
-
-def inject_theme_css() -> None:
-    st.markdown(
-        """
-        <style>
-        /* Área principal em fundo branco limpo */
-        .stApp {
-            background-color: #ffffff;
-            color: #111827;
-        }
-        /* Barra lateral esquerda branca */
-        section[data-testid="stSidebar"] {
-            background-color: #ffffff;
-            border-right: 1px solid #e5e7eb;
-        }
-        section[data-testid="stSidebar"] .block-container {
-            padding-top: 1.25rem;
-        }
-        .sidebar-brand {
-            display: flex;
-            align-items: center;
-            gap: 0.7rem;
-            padding: 0.25rem 0 1.1rem 0;
-            border-bottom: 1px solid #f1f5f9;
-            margin-bottom: 1rem;
-        }
-        .sidebar-logo {
-            width: 36px;
-            height: 36px;
-            border-radius: 50%;
-            background: radial-gradient(circle, #ffffff 18%, #111827 20%, #111827 65%, #374151 100%);
-            flex-shrink: 0;
-        }
-        .sidebar-brand-title {
-            font-size: 0.88rem;
-            font-weight: 700;
-            color: #111827;
-            line-height: 1.2;
-            letter-spacing: 0.01em;
-        }
-        .sidebar-brand-sub {
-            font-size: 0.74rem;
-            color: #6b7280;
-        }
-        .sidebar-section-label {
-            font-size: 0.68rem;
-            font-weight: 700;
-            letter-spacing: 0.09em;
-            text-transform: uppercase;
-            color: #9ca3af;
-            margin: 1rem 0 0.4rem 0;
-        }
-        .sidebar-footer {
-            margin-top: 2rem;
-            padding: 0.75rem;
-            border-radius: 10px;
-            background: #f8fafc;
-            border: 1px solid #e5e7eb;
-            font-size: 0.78rem;
-            color: #374151;
-        }
-        .sidebar-footer strong {
-            color: #111827;
-            display: block;
-        }
-        .sidebar-dot {
-            display: inline-block;
-            width: 7px;
-            height: 7px;
-            border-radius: 50%;
-            background: #10b981;
-            margin-right: 5px;
-        }
-        /* Faixa superior com mosaico de capas (fundo transparente/branco, sem corte) */
-        .top-mosaic-bar {
-            background: transparent;
-            border-radius: 14px;
-            padding: 0.5rem 0 1rem 0;
-            margin-bottom: 1.1rem;
-            box-shadow: none;
-            overflow: visible;
-        }
-        .top-mosaic-meta {
-            display: flex;
-            justify-content: flex-end;
-            align-items: center;
-            color: #6b7280;
-            font-size: 0.7rem;
-            letter-spacing: 0.06em;
-            text-transform: uppercase;
-            margin-bottom: 0.6rem;
-        }
-        .top-mosaic-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
-            gap: 10px;
-        }
-        .top-mosaic-tile {
-            aspect-ratio: 1 / 1;
-            min-height: 96px;
-            border-radius: 8px;
-            overflow: hidden;
-            background: #f3f4f6;
-            border: 1px solid #e5e7eb;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-        .top-mosaic-tile img {
-            width: 100%;
-            height: 100%;
-            object-fit: contain;
-            padding: 2px;
-            display: block;
-        }
-        .top-mosaic-tile--empty {
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: #9ca3af;
-            font-size: 0.65rem;
-            letter-spacing: 0.08em;
-        }
-        /* Cartões KPI da área principal */
-        .kpi-grid {
-            display: grid;
-            grid-template-columns: repeat(4, minmax(0, 1fr));
-            gap: 0.9rem;
-            margin: 1rem 0 1.4rem 0;
-        }
-        .kpi-card {
-            background: #ffffff;
-            border: 1px solid #e5e7eb;
-            border-radius: 12px;
-            padding: 1rem 1.1rem;
-            box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
-        }
-        .kpi-label {
-            font-size: 0.78rem;
-            color: #6b7280;
-            margin-bottom: 0.25rem;
-        }
-        .kpi-value {
-            font-size: 1.45rem;
-            font-weight: 700;
-            color: #111827;
-            line-height: 1.2;
-        }
-        .kpi-sub {
-            font-size: 0.73rem;
-            color: #059669;
-            margin-top: 0.2rem;
-        }
-        .kpi-sub--muted {
-            color: #6b7280;
-        }
-        .block-container {
-            padding-top: 1.2rem;
-            padding-bottom: 2rem;
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def render_top_mosaic(snapshot: dict[str, Any]) -> None:
-    covers = snapshot["covers"]
-    if covers:
-        tiles_html = "".join(
-            f'<div class="top-mosaic-tile">'
-            f'<img src="{html.escape(c["url"], quote=True)}" '
-            f'alt="{html.escape(c["artist"])} - {html.escape(c["title"])}" '
-            f'loading="lazy" referrerpolicy="no-referrer" /></div>'
-            for c in covers[:30]
-        )
-    else:
-        tiles_html = "".join(
-            '<div class="top-mosaic-tile top-mosaic-tile--empty">LP</div>'
-            for _ in range(12)
-        )
-
-    st.markdown(
-        f"""
-        <div class="top-mosaic-bar">
-            <div class="top-mosaic-grid">
-                {tiles_html}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-
-def render_sidebar(snapshot: dict[str, Any]) -> None:
-    with st.sidebar:
-        st.markdown(
-            """
-            <div class="sidebar-brand">
-                <div class="sidebar-logo"></div>
-                <div>
-                    <div class="sidebar-brand-title">Coleção de Discos do Dimas Bicalho</div>
-                    <div class="sidebar-brand-sub">Gestão de Coleção</div>
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        if st.button(
-            "🏠  Painel Principal",
-            type="primary" if st.session_state.page == "home" else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state.page = "home"
-            st.rerun()
-
-        st.markdown('<div class="sidebar-section-label">Cadastro</div>', unsafe_allow_html=True)
-        if st.button(
-            "📷  Cadastrar por Foto",
-            type="primary" if st.session_state.page == "cadastro" else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state.page = "cadastro"
-            st.rerun()
-
-        if st.button("➕  Cadastro Manual", use_container_width=True):
-            st.session_state.pending_drafts.append(empty_draft("manual"))
-            st.session_state.page = "cadastro"
-            st.rerun()
-
-        st.markdown('<div class="sidebar-section-label">Consulta</div>', unsafe_allow_html=True)
-        if st.button(
-            "🔍  Consultar Coleção",
-            type="primary" if st.session_state.page == "consulta" else "secondary",
-            use_container_width=True,
-        ):
-            st.session_state.page = "consulta"
-            st.rerun()
-
-        st.markdown(
-            f"""
-            <div class="sidebar-footer">
-                <strong>Coleção de {snapshot["total_count"]} Discos</strong>
-                <span class="sidebar-dot"></span>Banco de Dados Ativo
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-
 # ---------------------------------------------------------------------------
 # Navegação (Landing Page + Páginas)
 # ---------------------------------------------------------------------------
@@ -944,38 +563,169 @@ if "analysis_error" not in st.session_state:
     st.session_state.analysis_error = ""
 
 
-def render_home(snapshot: dict[str, Any]) -> None:
-    st.markdown("## Coleção de Discos do Dimas Bicalho")
-    st.caption("Sistema inteligente de catalogação e controle financeiro")
+THEME_CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:wght@600;700&display=swap');
+html, body, [class*="st-"] { font-family: 'Inter', sans-serif; }
+h1, h2, h3 { font-family: 'Playfair Display', serif !important; }
+.block-container { padding-top: 2rem; max-width: 1360px; }
+[data-testid="stBaseButton-primary"] p { color: #14110F; font-weight: 600; }
+.st-key-btn_cadastro button, .st-key-btn_consulta button {
+    min-height: 78px; border-radius: 18px; font-size: 1.1rem;
+    transition: transform .2s;
+}
+.st-key-btn_cadastro button:hover, .st-key-btn_consulta button:hover { transform: translateY(-3px); }
+.hero-eyebrow { font-size: .8rem; letter-spacing: 3px; text-transform: uppercase; color: #E8A33D; font-weight: 600; }
+.hero-title { font-family: 'Playfair Display', serif; font-weight: 700; font-size: clamp(2.4rem, 4.6vw, 4.2rem);
+              line-height: 1.05; margin: .6rem 0 0; color: #F3ECE0; }
+.hero-text { font-size: 1.12rem; line-height: 1.6; color: #CFC5B5; max-width: 33rem; margin: 1.2rem 0 2rem; }
+.brand { display: flex; align-items: center; gap: 12px; margin-bottom: 1.5rem; }
+.brand span { font-family: 'Playfair Display', serif; font-size: 1.4rem; font-weight: 700; color: #F3ECE0; }
+.features { display: flex; flex-wrap: wrap; gap: 14px 44px; margin-top: 1.5rem; padding-top: 1.4rem;
+            border-top: 1px solid #2E2723; color: #CFC5B5; font-size: .95rem; }
+.features i { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #E8A33D; margin-right: 10px; }
+@media (prefers-reduced-motion: reduce) {
+    .st-key-btn_cadastro button, .st-key-btn_consulta button { transition: none; }
+}
+</style>
+"""
 
-    ai_pct = (snapshot["ai_count"] / snapshot["total_count"] * 100.0) if snapshot["total_count"] else 0.0
-    st.markdown(
-        f"""
-        <div class="kpi-grid">
-            <div class="kpi-card">
-                <div class="kpi-label">Total de Discos</div>
-                <div class="kpi-value">{snapshot["total_count"]} LPs</div>
-                <div class="kpi-sub">Acervo confirmado</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Valor Investido</div>
-                <div class="kpi-value">{format_brl(snapshot["total_spent"])}</div>
-                <div class="kpi-sub kpi-sub--muted">Média de {format_brl(snapshot["avg_price"])} / disco</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Cadastrados via IA</div>
-                <div class="kpi-value">{snapshot["ai_count"]} discos</div>
-                <div class="kpi-sub kpi-sub--muted">{ai_pct:.1f}% por foto</div>
-            </div>
-            <div class="kpi-card">
-                <div class="kpi-label">Pendentes de Revisão</div>
-                <div class="kpi-value">{snapshot["pending_count"]} rascunhos</div>
-                <div class="kpi-sub kpi-sub--muted">Aguardando confirmação</div>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+HERO_TEXT = """
+<div class="brand">
+<svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><circle cx="17" cy="17" r="16" fill="#0B0908" stroke="#E8A33D" stroke-width="1.5"/><circle cx="17" cy="17" r="10" fill="none" stroke="#3A322C"/><circle cx="17" cy="17" r="5.5" fill="#E8A33D"/><circle cx="17" cy="17" r="1.6" fill="#0B0908"/></svg>
+<span>Minha Coleção</span></div>
+<div class="hero-eyebrow">Acervo de vinil</div>
+<h1 class="hero-title">Cada disco da sua coleção, no lugar certo.</h1>
+<p class="hero-text">Fotografe suas prateleiras, confirme os dados e acompanhe quanto você investiu. Depois, é só escolher um disco e ouvir.</p>
+"""
+
+FEATURES = """
+<div class="features">
+<div><i></i>Reconhecimento por foto</div>
+<div><i></i>Aviso de discos repetidos</div>
+<div><i></i>Valor investido sempre à vista</div>
+<div><i></i>Ouça direto do disco escolhido</div>
+</div>
+"""
+
+# Vitrine: vinil girando e quatro capas. Com mais de quatro capas, elas se revezam.
+HERO_VISUAL = """
+<!doctype html><html><head><meta charset="utf-8">
+<link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600&family=Inter:wght@400&display=swap" rel="stylesheet">
+<style>
+html,body{margin:0;background:transparent;font-family:Inter,sans-serif;color:#CFC5B5}
+.stage{position:relative;width:100%;max-width:560px;aspect-ratio:1/1;margin:0 auto;overflow:hidden}
+.disc{position:absolute;right:0;top:12.5%;width:78.5%;aspect-ratio:1/1;border-radius:50%;
+ background:radial-gradient(circle,#E8A33D 0 13%,#0B0908 13.5% 15%,#17120F 15.5% 100%);
+ box-shadow:0 30px 70px rgba(0,0,0,.6);animation:spin 14s linear infinite}
+.disc::after{content:"";position:absolute;inset:0;border-radius:50%;
+ background:repeating-radial-gradient(circle,transparent 0 6px,rgba(255,255,255,.045) 7px 8px),
+ conic-gradient(transparent 0 20%,rgba(255,255,255,.08) 25%,transparent 30% 70%,rgba(255,255,255,.08) 75%,transparent 80%)}
+.sleeve{position:absolute;aspect-ratio:1/1;border-radius:6px;overflow:hidden;box-shadow:0 18px 40px rgba(0,0,0,.55)}
+.sleeve img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0;transition:opacity .6s}
+.lab{position:absolute;left:0;right:0;bottom:0;padding:22px 10px 8px;opacity:0;transition:opacity .6s;
+ background:linear-gradient(transparent,rgba(10,8,7,.85));font-family:'Playfair Display',serif;font-size:clamp(11px,2.6vw,16px);color:#F3ECE0}
+.s1{left:0;top:3.6%;width:41%;transform:rotate(-7deg);background:radial-gradient(circle at 50% 46%,#2D6CDF 0 18%,#0E1116 19% 28%,#C0392B 29% 36%,#0E1116 37%)}
+.s2{left:26.8%;top:44.6%;width:41%;transform:rotate(4deg);background:repeating-linear-gradient(135deg,#1A1410 0 22px,#E8A33D 22px 44px)}
+.s3{left:60.7%;top:0;width:35.7%;transform:rotate(9deg);background:radial-gradient(ellipse at 50% 100%,#E8A33D 0 38%,#7A1F2B 39% 52%,#B23A48 53%)}
+.s4{left:53.6%;top:67.9%;width:32.1%;transform:rotate(-5deg);background:conic-gradient(#14110F 0 25%,#8A7F70 0 50%,#14110F 0 75%,#8A7F70 0)}
+.note{text-align:center;font-size:13px;margin-top:6px}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion: reduce){.disc{animation:none}}
+</style></head><body>
+<div class="stage" aria-hidden="true">
+<div class="disc"></div>
+<div class="sleeve s1"><img referrerpolicy="no-referrer" alt=""><div class="lab"></div></div>
+<div class="sleeve s2"><img referrerpolicy="no-referrer" alt=""><div class="lab"></div></div>
+<div class="sleeve s3"><img referrerpolicy="no-referrer" alt=""><div class="lab"></div></div>
+<div class="sleeve s4"><img referrerpolicy="no-referrer" alt=""><div class="lab"></div></div>
+</div>
+<div class="note" id="note"></div>
+<script>
+const covers = __DATA__;
+const slots = Array.from(document.querySelectorAll('.sleeve'));
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+document.getElementById('note').textContent = covers.length
+  ? 'Últimas adições à sua coleção'
+  : 'As capas dos discos cadastrados aparecerão aqui.';
+
+function show(slot, c) {
+  const img = slot.querySelector('img'), lab = slot.querySelector('.lab');
+  if (!c) { img.style.opacity = 0; lab.style.opacity = 0; return; }
+  img.onload = () => { img.style.opacity = 1; lab.textContent = c.a; lab.style.opacity = 1; };
+  img.onerror = () => { img.style.opacity = 0; lab.style.opacity = 0; };
+  img.src = c.u;
+}
+function hide(slot) {
+  slot.querySelector('img').style.opacity = 0;
+  slot.querySelector('.lab').style.opacity = 0;
+}
+slots.forEach((slot, i) => show(slot, covers[i]));
+
+if (covers.length > slots.length && !reduced) {
+  let next = slots.length, turn = 0;
+  setInterval(() => {
+    const slot = slots[turn % slots.length];
+    const c = covers[next % covers.length];
+    hide(slot);
+    setTimeout(() => show(slot, c), 650);
+    next++; turn++;
+  }, 3500);
+}
+</script></body></html>
+"""
+
+
+def show_html(content: str, height: int) -> None:
+    # Usa st.iframe nas versões novas do Streamlit e o método antigo nas anteriores.
+    if hasattr(st, "iframe"):
+        st.iframe(content, height=height)
+    else:
+        import streamlit.components.v1 as components
+
+        if content.lstrip().lower().startswith(("http://", "https://")):
+            components.iframe(content, height=height)
+        else:
+            components.html(content, height=height)
+
+
+def apply_theme() -> None:
+    st.markdown(THEME_CSS, unsafe_allow_html=True)
+
+
+def render_home() -> None:
+    covers = latest_covers(12)
+    data = json.dumps(covers, ensure_ascii=False).replace("</", "<\\/")
+
+    left, right = st.columns([11, 10], gap="large", vertical_alignment="center")
+
+    with left:
+        st.markdown(HERO_TEXT, unsafe_allow_html=True)
+        col1, col2 = st.columns(2, gap="medium")
+        with col1:
+            if st.button(
+                ":material/photo_camera:  Cadastrar discos",
+                key="btn_cadastro",
+                type="primary",
+                width="stretch",
+            ):
+                st.session_state.page = "cadastro"
+                st.rerun()
+            st.caption("Envie uma foto e o sistema reconhece os álbuns.")
+        with col2:
+            if st.button(
+                ":material/search:  Consultar coleção",
+                key="btn_consulta",
+                width="stretch",
+            ):
+                st.session_state.page = "consulta"
+                st.rerun()
+            st.caption("Painel, capas, faixas e player para ouvir.")
+
+    with right:
+        show_html(HERO_VISUAL.replace("__DATA__", data), height=600)
+
+    st.markdown(FEATURES, unsafe_allow_html=True)
 
 
 def render_cadastro() -> None:
@@ -1170,7 +920,7 @@ def render_consulta() -> None:
 
     with col_cover:
         if rec.get("cover_url"):
-            st.image(rec["cover_url"], caption=f"{rec['artist']} - {rec['title']}", use_container_width=True)
+            st.image(rec["cover_url"], caption=f"{rec['artist']} - {rec['title']}", width="stretch")
         else:
             st.warning("Capa não encontrada nos provedores consultados.")
 
@@ -1225,32 +975,11 @@ def render_consulta() -> None:
                     )
         embed_url = youtube_embed_url(yt_link)
         if embed_url:
-            st.components.v1.iframe(embed_url, height=400)
+            show_html(embed_url, height=400)
         else:
             st.caption(
                 "Álbum não localizado no YouTube. Confira a chave de acesso ou informe o link na edição."
             )
-
-        if st.button("Buscar álbum completo no YouTube", key=f"yt_refresh_{rec['id']}"):
-            search_youtube.clear()
-            new_yt = resolve_youtube_url(rec["artist"], rec["title"])
-            if new_yt:
-                with get_conn() as conn:
-                    conn.execute(
-                        "UPDATE records SET youtube_url = ? WHERE id = ?",
-                        (new_yt, rec["id"]),
-                    )
-                st.session_state.pop(f"ed_sp_{rec['id']}", None)
-                st.rerun()
-            else:
-                st.info("Não foi encontrada uma playlist ou vídeo completo para este álbum.")
-
-        st.subheader("Onde ouvir o álbum completo")
-        links = build_streaming_links(rec["artist"], rec["title"])
-        l1, l2, l3 = st.columns(3)
-        l1.link_button("YouTube Music", links["YouTube Music"], use_container_width=True)
-        l2.link_button("Spotify", links["Spotify"], use_container_width=True)
-        l3.link_button("Deezer", links["Deezer"], use_container_width=True)
 
     with st.expander("Editar dados ou valor pago deste disco"):
         new_artist = st.text_input("Artista", value=rec["artist"], key=f"ed_art_{rec['id']}")
@@ -1293,14 +1022,13 @@ def render_consulta() -> None:
             st.rerun()
 
 
-inject_theme_css()
-ui_snapshot = get_ui_snapshot()
-render_sidebar(ui_snapshot)
-render_top_mosaic(ui_snapshot)
+apply_theme()
 
 if st.session_state.page == "home":
-    render_home(ui_snapshot)
+    render_home()
 elif st.session_state.page == "cadastro":
     render_cadastro()
 else:
     render_consulta()
+
+
