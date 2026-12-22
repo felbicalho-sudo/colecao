@@ -976,23 +976,6 @@ def render_home(snapshot: dict[str, Any]) -> None:
         unsafe_allow_html=True,
     )
 
-    col1, col2 = st.columns(2, gap="large")
-    with col1:
-        with st.container(border=True):
-            st.subheader("Novo Cadastro por Foto")
-            st.caption("Envie uma foto, valide duplicidades, ajuste campos e informe o valor pago.")
-            if st.button("Ir para Cadastro", type="primary", use_container_width=True):
-                st.session_state.page = "cadastro"
-                st.rerun()
-
-    with col2:
-        with st.container(border=True):
-            st.subheader("Busca Rápida na Coleção")
-            st.caption("Dashboard com totais, busca por menu, capa, faixas e player do YouTube.")
-            if st.button("Ir para Consulta", use_container_width=True):
-                st.session_state.page = "consulta"
-                st.rerun()
-
 
 def render_cadastro() -> None:
     col_top, _ = st.columns([1, 5])
