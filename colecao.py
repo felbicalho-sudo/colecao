@@ -7,11 +7,11 @@ import re
 import sqlite3
 import time
 import unicodedata
+import urllib.parse
 import uuid
 from datetime import datetime
 from io import BytesIO
 from typing import Any
-from urllib.parse import quote, quote_plus
 
 import requests
 import streamlit as st
@@ -549,31 +549,6 @@ def youtube_embed_url(url: str) -> str:
     return f"https://www.youtube.com/embed/{video.group(1)}" if video else ""
 
 
-def build_streaming_links(artist: str, title: str) -> dict[str, str]:
-    query = f"{artist or ''} {title or ''}".strip()
-    yt_music_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
-    spotify_url = f"https://open.spotify.com/search/{quote(query)}"
-    deezer_url = f"https://www.deezer.com/search/{quote(query)}"
-
-    try:
-        results = get_json(
-            "https://api.deezer.com/search/album", params={"q": query}
-        ).get("data", [])
-        for item in results:
-            name = f"{item.get('artist', {}).get('name', '')} {item.get('title', '')}"
-            if item.get("link") and same_album(artist, title, name):
-                deezer_url = item["link"]
-                break
-    except (requests.RequestException, KeyError, ValueError):
-        pass
-
-    return {
-        "YouTube Music": yt_music_url,
-        "Spotify": spotify_url,
-        "Deezer": deezer_url,
-    }
-
-
 # ---------------------------------------------------------------------------
 # Navegação (Landing Page + Páginas)
 # ---------------------------------------------------------------------------
@@ -686,6 +661,24 @@ if (covers.length > slots.length && !reduced) {
     next++; turn++;
   }, 3500);
 </script></body></html>
+STREAMING_SERVICES = [
+    ("Spotify", "spotify", "1DB954", "https://open.spotify.com/search/{q}"),
+    ("YouTube Music", "youtubemusic", "FF0000", "https://music.youtube.com/search?q={q}"),
+    ("Deezer", "deezer", "A238FF", "https://www.deezer.com/search/{q}"),
+    ("Apple Music", "applemusic", "FA243C", "https://music.apple.com/br/search?term={q}"),
+]
+def render_streaming_links(artist: str, title: str) -> None:
+    """Logos dos aplicativos com botões que abrem a busca do disco em nova aba."""
+    query = urllib.parse.quote(f"{artist} {title}")
+    columns = st.columns(len(STREAMING_SERVICES), gap="small")
+    for col, (name, slug, color, url) in zip(columns, STREAMING_SERVICES):
+        with col:
+            st.markdown(
+                f'<div class="streaming-logo"><img src="https://cdn.simpleicons.org/{slug}/{color}" '
+                f'alt="Logo do {name}"></div>',
+                unsafe_allow_html=True,
+            )
+            st.link_button(name, url.format(q=query), width="stretch")
 
 
 def show_html(content: str, height: int) -> None:
@@ -985,12 +978,8 @@ def render_consulta() -> None:
                 "Álbum não localizado no YouTube. Confira a chave de acesso ou informe o link na edição."
             )
 
-        st.subheader("Onde ouvir o álbum completo")
-        links = build_streaming_links(rec["artist"], rec["title"])
-        l1, l2, l3 = st.columns(3)
-        l1.link_button("YouTube Music", links["YouTube Music"], use_container_width=True)
-        l2.link_button("Spotify", links["Spotify"], use_container_width=True)
-        l3.link_button("Deezer", links["Deezer"], use_container_width=True)
+        st.markdown("**Ouvir o disco completo em outros aplicativos**")
+        render_streaming_links(rec["artist"], rec["title"])
 
     with st.expander("Editar dados ou valor pago deste disco"):
         new_artist = st.text_input("Artista", value=rec["artist"], key=f"ed_art_{rec['id']}")
