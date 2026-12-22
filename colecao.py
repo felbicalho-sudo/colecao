@@ -764,7 +764,7 @@ def inject_theme_css() -> None:
         }
         .top-mosaic-meta {
             display: flex;
-            justify-content: space-between;
+            justify-content: flex-end;
             align-items: center;
             color: #d1d5db;
             font-size: 0.7rem;
@@ -861,7 +861,6 @@ def render_top_mosaic(snapshot: dict[str, Any]) -> None:
         f"""
         <div class="top-mosaic-bar">
             <div class="top-mosaic-meta">
-                <span>Discos recentemente adicionados &bull; {snapshot["total_count"]} LPs no acervo</span>
                 <span>{len(covers)} capas no mural</span>
             </div>
             <div class="top-mosaic-grid">
