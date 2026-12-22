@@ -264,6 +264,8 @@ def latest_covers(limit: int = 12) -> list[dict[str, str]]:
             (limit,),
         ).fetchall()
     return [{"a": r["artist"], "t": r["title"], "u": r["cover_url"]} for r in rows]
+
+
 # ---------------------------------------------------------------------------
 # Análise de foto com Gemini Multimodal (retry 503/429 + jitter + fallback)
 # ---------------------------------------------------------------------------
@@ -563,9 +565,11 @@ if "analysis_error" not in st.session_state:
 
 
 THEME_CSS = """
+<style>
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:wght@600;700&display=swap');
 .stApp, .stApp p, .stApp label, .stApp input, .stApp textarea, .stApp button, .stApp li {
     font-family: 'Inter', sans-serif;
+}
 h1, h2, h3 { font-family: 'Playfair Display', serif !important; }
 [data-testid="stIconMaterial"] { font-family: 'Material Symbols Rounded' !important; }
 .stApp { background: #FAF8F4; color: #14110F; }
@@ -574,6 +578,7 @@ h1, h2, h3 { font-family: 'Playfair Display', serif !important; }
 .st-key-btn_cadastro button, .st-key-btn_consulta button {
     min-height: 78px; border-radius: 18px; font-size: 1.1rem;
     transition: transform .2s;
+}
 .st-key-btn_cadastro button:hover, .st-key-btn_consulta button:hover { transform: translateY(-3px); }
 .hero-eyebrow { font-size: .8rem; letter-spacing: 3px; text-transform: uppercase; color: #14110F; font-weight: 600; }
 .hero-title { font-family: 'Playfair Display', serif; font-weight: 700; font-size: clamp(2.4rem, 4.6vw, 4.2rem);
@@ -589,7 +594,10 @@ h1, h2, h3 { font-family: 'Playfair Display', serif !important; }
 .streaming-logo img { width: 40px; height: 40px; }
 @media (prefers-reduced-motion: reduce) {
     .st-key-btn_cadastro button, .st-key-btn_consulta button { transition: none; }
+}
 </style>
+"""
+
 HERO_TEXT = """
 <div class="brand">
 <svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><circle cx="17" cy="17" r="16" fill="#14110F" stroke="#E8A33D" stroke-width="1.5"/><circle cx="17" cy="17" r="10" fill="none" stroke="#3A322C"/><circle cx="17" cy="17" r="5.5" fill="#E8A33D"/><circle cx="17" cy="17" r="1.6" fill="#0B0908"/></svg>
@@ -597,16 +605,22 @@ HERO_TEXT = """
 <div class="hero-eyebrow">Acervo de vinil</div>
 <h1 class="hero-title">Cada disco da sua coleção, no lugar certo.</h1>
 <p class="hero-text">Fotografe suas prateleiras, confirme os dados e acompanhe quanto você investiu. Depois, é só escolher um disco e ouvir.</p>
+"""
+
 FEATURES = """
 <div class="features">
 <div><i></i>Reconhecimento por foto</div>
 <div><i></i>Aviso de discos repetidos</div>
 <div><i></i>Valor investido sempre à vista</div>
 <div><i></i>Ouça direto do disco escolhido</div>
+</div>
+"""
+
 # Vitrine: vinil girando e quatro capas. Com mais de quatro capas, elas se revezam.
 HERO_VISUAL = """
 <!doctype html><html><head><meta charset="utf-8">
 <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@600&family=Inter:wght@400&display=swap" rel="stylesheet">
+<style>
 html,body{margin:0;background:transparent;font-family:Inter,sans-serif;color:#14110F}
 .stage{position:relative;width:100%;max-width:560px;aspect-ratio:1/1;margin:0 auto;overflow:hidden}
 .disc{position:absolute;right:0;top:12.5%;width:78.5%;aspect-ratio:1/1;border-radius:50%;
@@ -633,6 +647,7 @@ html,body{margin:0;background:transparent;font-family:Inter,sans-serif;color:#14
 <div class="sleeve s2"><img referrerpolicy="no-referrer" alt=""><div class="lab"></div></div>
 <div class="sleeve s3"><img referrerpolicy="no-referrer" alt=""><div class="lab"></div></div>
 <div class="sleeve s4"><img referrerpolicy="no-referrer" alt=""><div class="lab"></div></div>
+</div>
 <div class="note" id="note"></div>
 <script>
 const covers = __DATA__;
@@ -641,16 +656,20 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 document.getElementById('note').textContent = covers.length
   ? 'Últimas adições à sua coleção'
   : 'As capas dos discos cadastrados aparecerão aqui.';
+
 function show(slot, c) {
   const img = slot.querySelector('img'), lab = slot.querySelector('.lab');
   if (!c) { img.style.opacity = 0; lab.style.opacity = 0; return; }
   img.onload = () => { img.style.opacity = 1; lab.textContent = c.a; lab.style.opacity = 1; };
   img.onerror = () => { img.style.opacity = 0; lab.style.opacity = 0; };
   img.src = c.u;
+}
 function hide(slot) {
   slot.querySelector('img').style.opacity = 0;
   slot.querySelector('.lab').style.opacity = 0;
+}
 slots.forEach((slot, i) => show(slot, covers[i]));
+
 if (covers.length > slots.length && !reduced) {
   let next = slots.length, turn = 0;
   setInterval(() => {
@@ -660,13 +679,19 @@ if (covers.length > slots.length && !reduced) {
     setTimeout(() => show(slot, c), 650);
     next++; turn++;
   }, 3500);
+}
 </script></body></html>
+"""
+
+
 STREAMING_SERVICES = [
     ("Spotify", "spotify", "1DB954", "https://open.spotify.com/search/{q}"),
     ("YouTube Music", "youtubemusic", "FF0000", "https://music.youtube.com/search?q={q}"),
     ("Deezer", "deezer", "A238FF", "https://www.deezer.com/search/{q}"),
     ("Apple Music", "applemusic", "FA243C", "https://music.apple.com/br/search?term={q}"),
 ]
+
+
 def render_streaming_links(artist: str, title: str) -> None:
     """Logos dos aplicativos com botões que abrem a busca do disco em nova aba."""
     query = urllib.parse.quote(f"{artist} {title}")
@@ -1033,3 +1058,5 @@ elif st.session_state.page == "cadastro":
     render_cadastro()
 else:
     render_consulta()
+
+
