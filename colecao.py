@@ -705,7 +705,6 @@ def render_streaming_links(artist: str, title: str) -> None:
             )
             st.link_button(name, url.format(q=query), width="stretch")
 
-
 def show_html(content: str, height: int) -> None:
     # Usa st.iframe nas versões novas do Streamlit e o método antigo nas anteriores.
     if hasattr(st, "iframe"):
