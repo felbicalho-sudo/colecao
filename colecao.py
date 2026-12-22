@@ -920,7 +920,7 @@ def render_consulta() -> None:
 
     with col_cover:
         if rec.get("cover_url"):
-            st.image(rec["cover_url"], caption=f"{rec['artist']} - {rec['title']}", use_container_width=True)
+            st.image(rec["cover_url"], caption=f"{rec['artist']} - {rec['title']}", width="stretch")
         else:
             st.warning("Capa não encontrada nos provedores consultados.")
 
