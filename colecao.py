@@ -733,15 +733,23 @@ def render_home() -> None:
         st.markdown(HERO_TEXT, unsafe_allow_html=True)
         col1, col2 = st.columns(2, gap="medium")
         with col1:
+            if st.button(
                 ":material/photo_camera:  Cadastrar discos",
                 key="btn_cadastro",
                 type="primary",
+                width="stretch",
+            ):
                 st.session_state.page = "cadastro"
+                st.rerun()
             st.caption("Envie uma foto e o sistema reconhece os álbuns.")
         with col2:
+            if st.button(
                 ":material/search:  Consultar coleção",
                 key="btn_consulta",
+                width="stretch",
+            ):
                 st.session_state.page = "consulta"
+                st.rerun()
             st.caption("Painel, capas, faixas e player para ouvir.")
 
     with right:
