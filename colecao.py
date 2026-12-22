@@ -1,7 +1,5 @@
 # Sistema de gerenciamento de coleção de discos de vinil
 
-# Sistema de gerenciamento de coleção de discos de vinil
-
 import html
 import json
 import os
@@ -14,6 +12,7 @@ import uuid
 from datetime import datetime
 from io import BytesIO
 from typing import Any
+from urllib.parse import quote, quote_plus
 
 import requests
 import streamlit as st
@@ -29,7 +28,7 @@ FALLBACK_MODELS = ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.1-flas
 TRANSIENT_CODES = (429, 500, 502, 503, 504)
 
 st.set_page_config(
-    page_title="Acervo de Vinil",
+    page_title="Coleção de Discos do Dimas Bicalho",
     page_icon="💿",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -482,7 +481,7 @@ def fetch_metadata_and_cover(artist: str, title: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Player do YouTube
+# Player do YouTube + Links de Streaming
 # ---------------------------------------------------------------------------
 def get_secret(name: str) -> str:
     value = os.getenv(name)
@@ -494,28 +493,100 @@ def get_secret(name: str) -> str:
         return ""
 
 
+def _parse_iso_duration_seconds(duration: str) -> int:
+    match = re.match(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", duration or "")
+    if not match:
+        return 0
+    hours = int(match.group(1) or 0)
+    minutes = int(match.group(2) or 0)
+    seconds = int(match.group(3) or 0)
+    return hours * 3600 + minutes * 60 + seconds
+
+
 @st.cache_data(ttl=86400, show_spinner=False)
 def search_youtube(artist: str, title: str, api_key: str) -> str:
-    # Procura primeiro uma playlist do álbum; depois, um vídeo completo.
-    for kind, query in (("playlist", "album"), ("video", "full album")):
-        resp = requests.get(
-            "https://www.googleapis.com/youtube/v3/search",
+    headers = {"X-goog-api-key": api_key}
+
+    # 1) Tenta playlists e escolhe a que realmente tem várias faixas (evita playlist com 1 vídeo)
+    resp_pl = requests.get(
+        "https://www.googleapis.com/youtube/v3/search",
+        params={
+            "part": "snippet",
+            "q": f"{artist} {title} full album",
+            "type": "playlist",
+            "maxResults": 5,
+        },
+        headers=headers,
+        timeout=8,
+    )
+    resp_pl.raise_for_status()
+    pl_items = resp_pl.json().get("items", [])
+    pl_ids = [
+        item["id"]["playlistId"]
+        for item in pl_items
+        if item.get("id", {}).get("playlistId")
+    ]
+    if pl_ids:
+        pl_details = requests.get(
+            "https://www.googleapis.com/youtube/v3/playlists",
             params={
-                "part": "snippet",
-                "q": f"{artist} {title} {query}",
-                "type": kind,
-                "maxResults": 1,
+                "part": "contentDetails,snippet",
+                "id": ",".join(pl_ids),
             },
-            headers={"X-goog-api-key": api_key},
+            headers=headers,
             timeout=8,
         )
-        resp.raise_for_status()
-        items = resp.json().get("items", [])
-        if items:
-            found = items[0]["id"]
-            if kind == "playlist":
-                return f"https://www.youtube.com/playlist?list={found['playlistId']}"
-            return f"https://www.youtube.com/watch?v={found['videoId']}"
+        pl_details.raise_for_status()
+        best_pl_id = ""
+        best_count = 0
+        for pl in pl_details.json().get("items", []):
+            item_count = int(pl.get("contentDetails", {}).get("itemCount") or 0)
+            if item_count >= 4 and item_count > best_count:
+                best_count = item_count
+                best_pl_id = pl["id"]
+        if best_pl_id:
+            return f"https://www.youtube.com/playlist?list={best_pl_id}"
+
+    # 2) Fallback: procura um vídeo de álbum completo (duração >= 20 minutos)
+    resp_vid = requests.get(
+        "https://www.googleapis.com/youtube/v3/search",
+        params={
+            "part": "snippet",
+            "q": f"{artist} {title} full album",
+            "type": "video",
+            "videoDuration": "long",
+            "maxResults": 5,
+        },
+        headers=headers,
+        timeout=8,
+    )
+    resp_vid.raise_for_status()
+    vid_items = resp_vid.json().get("items", [])
+    vid_ids = [
+        item["id"]["videoId"]
+        for item in vid_items
+        if item.get("id", {}).get("videoId")
+    ]
+    if vid_ids:
+        vid_details = requests.get(
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={
+                "part": "contentDetails,snippet",
+                "id": ",".join(vid_ids),
+            },
+            headers=headers,
+            timeout=8,
+        )
+        vid_details.raise_for_status()
+        for vid in vid_details.json().get("items", []):
+            secs = _parse_iso_duration_seconds(
+                vid.get("contentDetails", {}).get("duration", "")
+            )
+            if secs >= 1200:
+                return f"https://www.youtube.com/watch?v={vid['id']}"
+        # Se nenhum passou de 20 min, retorna o primeiro vídeo longo encontrado
+        return f"https://www.youtube.com/watch?v={vid_ids[0]}"
+
     return ""
 
 
@@ -540,6 +611,31 @@ def youtube_embed_url(url: str) -> str:
     return f"https://www.youtube.com/embed/{video.group(1)}" if video else ""
 
 
+def build_streaming_links(artist: str, title: str) -> dict[str, str]:
+    query = f"{artist or ''} {title or ''}".strip()
+    yt_music_url = f"https://music.youtube.com/search?q={quote_plus(query)}"
+    spotify_url = f"https://open.spotify.com/search/{quote(query)}"
+    deezer_url = f"https://www.deezer.com/search/{quote(query)}"
+
+    try:
+        results = get_json(
+            "https://api.deezer.com/search/album", params={"q": query}
+        ).get("data", [])
+        for item in results:
+            name = f"{item.get('artist', {}).get('name', '')} {item.get('title', '')}"
+            if item.get("link") and same_album(artist, title, name):
+                deezer_url = item["link"]
+                break
+    except (requests.RequestException, KeyError, ValueError):
+        pass
+
+    return {
+        "YouTube Music": yt_music_url,
+        "Spotify": spotify_url,
+        "Deezer": deezer_url,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Estilo visual (somente apresentação — não altera lógica de negócio)
 # ---------------------------------------------------------------------------
@@ -549,15 +645,6 @@ def format_brl(value: float) -> str:
 
 def get_ui_snapshot() -> dict[str, Any]:
     with get_conn() as conn:
-        recent_rows = conn.execute(
-            """
-            SELECT id, artist, title, year, price_paid, cover_url, confidence
-            FROM records
-            WHERE status = 'confirmed'
-            ORDER BY id DESC
-            LIMIT 8
-            """
-        ).fetchall()
         cover_rows = conn.execute(
             """
             SELECT artist, title, cover_url
@@ -590,7 +677,6 @@ def get_ui_snapshot() -> dict[str, Any]:
         "avg_price": (total_spent / total_count) if total_count else 0.0,
         "ai_count": int(ai_count_row["cnt"]) if ai_count_row else 0,
         "pending_count": len(st.session_state.get("pending_drafts", [])),
-        "recent": [dict(r) for r in recent_rows],
         "covers": covers,
     }
 
@@ -628,14 +714,14 @@ def inject_theme_css() -> None:
             flex-shrink: 0;
         }
         .sidebar-brand-title {
-            font-size: 0.95rem;
+            font-size: 0.88rem;
             font-weight: 700;
             color: #111827;
-            line-height: 1.15;
-            letter-spacing: 0.02em;
+            line-height: 1.2;
+            letter-spacing: 0.01em;
         }
         .sidebar-brand-sub {
-            font-size: 0.75rem;
+            font-size: 0.74rem;
             color: #6b7280;
         }
         .sidebar-section-label {
@@ -745,65 +831,6 @@ def inject_theme_css() -> None:
         .kpi-sub--muted {
             color: #6b7280;
         }
-        /* Cartões dos últimos discos */
-        .recent-grid {
-            display: grid;
-            grid-template-columns: repeat(4, minmax(0, 1fr));
-            gap: 0.9rem;
-            margin-top: 0.6rem;
-        }
-        .recent-card {
-            display: flex;
-            align-items: center;
-            gap: 0.75rem;
-            background: #ffffff;
-            border: 1px solid #e5e7eb;
-            border-radius: 12px;
-            padding: 0.65rem;
-        }
-        .recent-cover {
-            width: 56px;
-            height: 56px;
-            border-radius: 7px;
-            overflow: hidden;
-            background: #f3f4f6;
-            flex-shrink: 0;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            color: #9ca3af;
-            font-size: 1.1rem;
-        }
-        .recent-cover img {
-            width: 100%;
-            height: 100%;
-            object-fit: cover;
-        }
-        .recent-info {
-            min-width: 0;
-        }
-        .recent-title {
-            font-size: 0.84rem;
-            font-weight: 600;
-            color: #111827;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-        }
-        .recent-meta {
-            font-size: 0.74rem;
-            color: #6b7280;
-        }
-        .recent-badge {
-            display: inline-block;
-            margin-top: 0.25rem;
-            padding: 0.1rem 0.45rem;
-            border-radius: 999px;
-            background: #ecfdf5;
-            color: #047857;
-            font-size: 0.68rem;
-            font-weight: 600;
-        }
         .block-container {
             padding-top: 1.2rem;
             padding-bottom: 2rem;
@@ -853,7 +880,7 @@ def render_sidebar(snapshot: dict[str, Any]) -> None:
             <div class="sidebar-brand">
                 <div class="sidebar-logo"></div>
                 <div>
-                    <div class="sidebar-brand-title">ACERVO DE VINIL</div>
+                    <div class="sidebar-brand-title">Coleção de Discos do Dimas Bicalho</div>
                     <div class="sidebar-brand-sub">Gestão de Coleção</div>
                 </div>
             </div>
@@ -917,7 +944,7 @@ if "analysis_error" not in st.session_state:
 
 
 def render_home(snapshot: dict[str, Any]) -> None:
-    st.markdown("## Olá! Gerencie seus discos de vinil")
+    st.markdown("## Coleção de Discos do Dimas Bicalho")
     st.caption("Sistema inteligente de catalogação e controle financeiro")
 
     ai_pct = (snapshot["ai_count"] / snapshot["total_count"] * 100.0) if snapshot["total_count"] else 0.0
@@ -965,39 +992,6 @@ def render_home(snapshot: dict[str, Any]) -> None:
             if st.button("Ir para Consulta", use_container_width=True):
                 st.session_state.page = "consulta"
                 st.rerun()
-
-    st.markdown("### Últimos Discos Adicionados")
-    recent = snapshot["recent"][:4]
-    if recent:
-        cards_html = []
-        for r in recent:
-            cover_url = (r.get("cover_url") or "").strip()
-            cover_html = (
-                f'<img src="{html.escape(cover_url, quote=True)}" alt="" loading="lazy" referrerpolicy="no-referrer" />'
-                if cover_url.startswith(("http://", "https://"))
-                else "💿"
-            )
-            title_line = f"{r['artist']} — {r['title']}"
-            year_txt = str(r.get("year") or "s/d")
-            price_txt = format_brl(float(r.get("price_paid") or 0.0))
-            cards_html.append(
-                f"""
-                <div class="recent-card">
-                    <div class="recent-cover">{cover_html}</div>
-                    <div class="recent-info">
-                        <div class="recent-title">{html.escape(title_line)}</div>
-                        <div class="recent-meta">{html.escape(year_txt)} &bull; {html.escape(price_txt)}</div>
-                        <span class="recent-badge">Confirmado</span>
-                    </div>
-                </div>
-                """
-            )
-        st.markdown(
-            f'<div class="recent-grid">{"".join(cards_html)}</div>',
-            unsafe_allow_html=True,
-        )
-    else:
-        st.info("Nenhum disco cadastrado ainda. Clique em 'Ir para Cadastro' para começar.")
 
 
 def render_cadastro() -> None:
@@ -1252,6 +1246,27 @@ def render_consulta() -> None:
             st.caption(
                 "Álbum não localizado no YouTube. Confira a chave de acesso ou informe o link na edição."
             )
+
+        if st.button("Buscar álbum completo no YouTube", key=f"yt_refresh_{rec['id']}"):
+            search_youtube.clear()
+            new_yt = resolve_youtube_url(rec["artist"], rec["title"])
+            if new_yt:
+                with get_conn() as conn:
+                    conn.execute(
+                        "UPDATE records SET youtube_url = ? WHERE id = ?",
+                        (new_yt, rec["id"]),
+                    )
+                st.session_state.pop(f"ed_sp_{rec['id']}", None)
+                st.rerun()
+            else:
+                st.info("Não foi encontrada uma playlist ou vídeo completo para este álbum.")
+
+        st.subheader("Onde ouvir o álbum completo")
+        links = build_streaming_links(rec["artist"], rec["title"])
+        l1, l2, l3 = st.columns(3)
+        l1.link_button("YouTube Music", links["YouTube Music"], use_container_width=True)
+        l2.link_button("Spotify", links["Spotify"], use_container_width=True)
+        l3.link_button("Deezer", links["Deezer"], use_container_width=True)
 
     with st.expander("Editar dados ou valor pago deste disco"):
         new_artist = st.text_input("Artista", value=rec["artist"], key=f"ed_art_{rec['id']}")
