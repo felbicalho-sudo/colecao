@@ -77,6 +77,9 @@ def init_db() -> None:
             ("market_orig_value", "REAL"),
             ("market_orig_currency", "TEXT"),
             ("market_fx", "REAL"),
+            ("ml_price", "REAL"),
+            ("ml_note", "TEXT"),
+            ("ml_updated_at", "TEXT"),
         )
         if "market_fx" not in columns:
             # Primeira vez com conversão de moeda: força nova consulta de todos os discos.
@@ -1093,6 +1096,25 @@ def render_cadastro() -> None:
             st.rerun()
 
 
+def mercadolivre_search_url(artist: str, title: str) -> str:
+    words = "-".join(fold(f"{artist} {title} vinil").split())
+    return f"https://lista.mercadolivre.com.br/{words}"
+
+
+def get_ml_totals() -> dict[str, float]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(SUM(ml_price), 0.0) AS total,
+                   COALESCE(SUM(price_paid), 0.0) AS paid
+            FROM records
+            WHERE status = 'confirmed' AND ml_price IS NOT NULL AND ml_price > 0
+            """
+        ).fetchone()
+    return {"n": int(row["n"]), "total": float(row["total"]), "paid": float(row["paid"])}
+
+
 def sync_market_prices(batch_size: int = 10) -> None:
     """Atualiza automaticamente os preços pendentes, em lotes, sem botões."""
     pending = stale_market_records()
@@ -1127,30 +1149,41 @@ def render_consulta() -> None:
 
     st.header("Dashboard da Coleção")
 
+    flash = st.session_state.pop("flash", None)
+    if flash:
+        kind, text = flash
+        (st.warning if kind == "warning" else st.success)(text)
+
     sync_market_prices()
 
     total_count, total_spent = get_totals()
+    ml = get_ml_totals()
     market = get_market_totals()
 
-    k1, k2, k3 = st.columns(3)
+    k1, k2, k3, k4 = st.columns(4)
     k1.metric("Total de discos", total_count)
     k2.metric("Valor total investido", brl(total_spent))
-    if market["n"]:
-        diff = market["market_total"] - market["paid_with_market"]
+    if ml["n"]:
+        diff = ml["total"] - ml["paid"]
         sign = "+" if diff >= 0 else "-"
         k3.metric(
-            "Valor de mercado (menor preço)",
-            brl(market["market_total"]),
+            "Valor no Mercado Livre",
+            brl(ml["total"]),
             delta=f"{sign} {brl(abs(diff))} sobre o valor pago",
             delta_color="normal",
         )
-        st.caption(
-            f"Referência: menor preço anunciado no Discogs para {market['n']} de {total_count} discos. "
-            f"Valor pago nesses discos: {brl(market['paid_with_market'])}."
-        )
     else:
-        k3.metric("Valor de mercado (menor preço)", "—")
-        st.caption("Os preços são consultados automaticamente ao abrir esta página.")
+        k3.metric("Valor no Mercado Livre", "—")
+    if market["n"]:
+        k4.metric("Referência Discogs (menor preço)", brl(market["market_total"]))
+    else:
+        k4.metric("Referência Discogs (menor preço)", "—")
+
+    st.caption(
+        f"Mercado Livre: {ml['n']} de {total_count} discos com preço informado. "
+        f"Valor pago nesses discos: {brl(ml['paid'])}. "
+        f"Discogs: {market['n']} de {total_count} discos com referência internacional."
+    )
 
     st.divider()
     search = st.text_input("Buscar por artista, álbum, selo ou catálogo")
@@ -1223,6 +1256,32 @@ def render_consulta() -> None:
         else:
             st.caption("Preço de referência indisponível no momento. Será tentado ao recarregar a página.")
 
+
+        st.markdown("**Preço no Mercado Livre**")
+        st.link_button("Buscar este disco no Mercado Livre", mercadolivre_search_url(rec["artist"], rec["title"]))
+        ml_price = st.number_input(
+            "Preço encontrado (R$)",
+            min_value=0.0,
+            step=1.0,
+            format="%.2f",
+            value=float(rec.get("ml_price") or 0.0),
+            key=f"mlprice_{rec['id']}",
+        )
+        ml_note = st.text_input(
+            "Observação (novo, usado ou reedição)",
+            value=rec.get("ml_note") or "",
+            key=f"mlnote_{rec['id']}",
+        )
+        if st.button("Salvar preço do Mercado Livre", key=f"mlsave_{rec['id']}"):
+            with get_conn() as conn:
+                conn.execute(
+                    "UPDATE records SET ml_price = ?, ml_note = ?, ml_updated_at = ? WHERE id = ?",
+                    (ml_price if ml_price > 0 else None, ml_note.strip(), now_br(), rec["id"]),
+                )
+            st.session_state.flash = ("success", "Preço do Mercado Livre salvo.")
+            st.rerun()
+        if rec.get("ml_updated_at"):
+            st.caption(f"Último preço informado em {rec['ml_updated_at']}")
 
     with col_tracks:
         st.subheader("Faixas do álbum")
