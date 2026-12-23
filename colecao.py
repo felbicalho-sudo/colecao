@@ -1041,6 +1041,31 @@ def render_cadastro() -> None:
             st.rerun()
 
 
+def sync_market_prices(batch_size: int = 10) -> None:
+    """Atualiza automaticamente os preços pendentes, em lotes, sem botões."""
+    pending = stale_market_records()
+    if not pending:
+        return
+
+    batch = pending[:batch_size]
+    with st.status(
+        f"Atualizando preços de referência ({len(pending)} pendentes)...", expanded=False
+    ) as status:
+        for item in batch:
+            message = refresh_market_price(
+                item["id"], item["artist"], item["title"], item["discogs_release_id"]
+            )
+            if message:
+                # Para aqui para não repetir a falha em loop; tenta de novo ao recarregar.
+                status.update(label=message, state="error")
+                return
+            time.sleep(0.5)
+        status.update(label="Lote de preços atualizado", state="complete")
+
+    if len(pending) > len(batch):
+        st.rerun()
+
+
 def render_consulta() -> None:
     col_top, _ = st.columns([1, 5])
     with col_top:
@@ -1050,10 +1075,7 @@ def render_consulta() -> None:
 
     st.header("Dashboard da Coleção")
 
-    flash = st.session_state.pop("flash", None)
-    if flash:
-        kind, text = flash
-        (st.warning if kind == "warning" else st.success)(text)
+    sync_market_prices()
 
     total_count, total_spent = get_totals()
     market = get_market_totals()
@@ -1076,28 +1098,7 @@ def render_consulta() -> None:
         )
     else:
         k3.metric("Valor de mercado (menor preço)", "—")
-        st.caption("Consulte o preço de referência dos discos para preencher este indicador.")
-
-    if st.button("Atualizar preços do Discogs da coleção"):
-        pending = stale_market_records()
-        if not pending:
-            st.session_state.flash = ("success", "Todos os preços de referência estão atualizados.")
-            st.rerun()
-        message = ""
-        progress = st.progress(0.0, text="Consultando o Discogs...")
-        for i, item in enumerate(pending, start=1):
-            message = refresh_market_price(
-                item["id"], item["artist"], item["title"], item["discogs_release_id"]
-            )
-            progress.progress(i / len(pending), text=f"{i} de {len(pending)} discos")
-            if message:
-                break
-            time.sleep(0.5)
-        if message:
-            st.session_state.flash = ("warning", message)
-        else:
-            st.session_state.flash = ("success", f"Preços atualizados para {len(pending)} discos.")
-        st.rerun()
+        st.caption("Os preços são consultados automaticamente ao abrir esta página.")
 
     st.divider()
     search = st.text_input("Buscar por artista, álbum, selo ou catálogo")
@@ -1165,16 +1166,8 @@ def render_consulta() -> None:
                     f"https://www.discogs.com/release/{rec['discogs_release_id']}",
                 )
         else:
-            st.caption("Preço de referência ainda não consultado.")
+            st.caption("Preço de referência indisponível no momento. Será tentado ao recarregar a página.")
 
-        label = "Atualizar preço no Discogs" if rec.get("market_updated_at") else "Consultar preço no Discogs"
-        if st.button(label, key=f"mkt_{rec['id']}"):
-            with st.spinner("Consultando o Discogs..."):
-                message = refresh_market_price(
-                    rec["id"], rec["artist"], rec["title"], rec.get("discogs_release_id")
-                )
-            st.session_state.flash = ("warning", message) if message else ("success", "Preço de referência atualizado.")
-            st.rerun()
 
     with col_tracks:
         st.subheader("Faixas do álbum")
