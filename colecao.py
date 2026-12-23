@@ -9,7 +9,7 @@ import time
 import unicodedata
 import urllib.parse
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from typing import Any
 
@@ -69,6 +69,14 @@ def init_db() -> None:
         columns = [row["name"] for row in conn.execute("PRAGMA table_info(records)")]
         if "youtube_url" not in columns:
             conn.execute("ALTER TABLE records ADD COLUMN youtube_url TEXT DEFAULT ''")
+        for name, ddl in (
+            ("market_low", "REAL"),
+            ("market_for_sale", "INTEGER DEFAULT 0"),
+            ("market_updated_at", "TEXT"),
+            ("discogs_release_id", "INTEGER"),
+        ):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE records ADD COLUMN {name} {ddl}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_norm_key ON records (normalized_key)"
         )
@@ -264,6 +272,122 @@ def latest_covers(limit: int = 12) -> list[dict[str, str]]:
             (limit,),
         ).fetchall()
     return [{"a": r["artist"], "t": r["title"], "u": r["cover_url"]} for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Preço de referência (Discogs)
+# ---------------------------------------------------------------------------
+MARKET_STALE_DAYS = 7
+BR_TZ = timezone(timedelta(hours=-3))
+
+
+def brl(value: float | None) -> str:
+    return f"R$ {float(value or 0.0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def now_br() -> str:
+    return datetime.now(BR_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def discogs_headers() -> dict[str, str]:
+    headers = {"User-Agent": "VinilCatalog/1.0 (local-collection)"}
+    token = get_secret("DISCOGS_TOKEN")
+    if token:
+        headers["Authorization"] = f"Discogs token={token}"
+    return headers
+
+
+def find_discogs_release_id(artist: str, title: str) -> int | None:
+    headers = discogs_headers()
+    for extra in ({"format": "Vinyl"}, {}):
+        results = get_json(
+            "https://api.discogs.com/database/search",
+            headers=headers,
+            params={"q": f"{artist} {title}", "type": "release", "per_page": 10, **extra},
+        ).get("results", [])
+        for item in results:
+            if same_album(artist, title, item.get("title", "")):
+                return int(item["id"])
+    return None
+
+
+def fetch_discogs_market(release_id: int) -> dict[str, Any]:
+    data = get_json(
+        f"https://api.discogs.com/marketplace/stats/{release_id}",
+        headers=discogs_headers(),
+        params={"curr_abbr": "BRL"},
+    )
+    price = data.get("lowest_price") or {}
+    currency = price.get("currency")
+    low = price.get("value") if currency in (None, "BRL") else None
+    return {
+        "low": float(low) if low is not None else None,
+        "for_sale": int(data.get("num_for_sale") or 0),
+    }
+
+
+def refresh_market_price(
+    record_id: int, artist: str, title: str, release_id: int | None = None
+) -> str:
+    """Atualiza o preço de referência de um disco. Devolve uma mensagem de erro, ou vazio."""
+    try:
+        if not release_id:
+            release_id = find_discogs_release_id(artist, title)
+        market = fetch_discogs_market(release_id) if release_id else {"low": None, "for_sale": 0}
+    except requests.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else None
+        if status == 429:
+            return "O limite de consultas do Discogs foi atingido. Aguarde um minuto e tente de novo."
+        if status == 404:
+            release_id, market = None, {"low": None, "for_sale": 0}
+        else:
+            return "Não foi possível consultar o Discogs agora. Tente novamente em alguns minutos."
+    except (requests.RequestException, KeyError, ValueError, TypeError):
+        return "Não foi possível consultar o Discogs agora. Tente novamente em alguns minutos."
+
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE records
+            SET market_low = ?, market_for_sale = ?, discogs_release_id = ?, market_updated_at = ?
+            WHERE id = ?
+            """,
+            (market["low"], market["for_sale"], release_id, now_br(), record_id),
+        )
+    return ""
+
+
+def get_market_totals() -> dict[str, float]:
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS n,
+                   COALESCE(SUM(market_low), 0.0) AS market_total,
+                   COALESCE(SUM(price_paid), 0.0) AS paid_with_market
+            FROM records
+            WHERE status = 'confirmed' AND market_low IS NOT NULL AND market_low > 0
+            """
+        ).fetchone()
+    return {
+        "n": int(row["n"]),
+        "market_total": float(row["market_total"]),
+        "paid_with_market": float(row["paid_with_market"]),
+    }
+
+
+def stale_market_records() -> list[dict[str, Any]]:
+    threshold = (datetime.now(BR_TZ) - timedelta(days=MARKET_STALE_DAYS)).strftime("%Y-%m-%d %H:%M")
+    with get_conn() as conn:
+        rows = conn.execute(
+            """
+            SELECT id, artist, title, discogs_release_id FROM records
+            WHERE status = 'confirmed'
+              AND (market_updated_at IS NULL OR market_updated_at < ?)
+            ORDER BY artist ASC, title ASC
+            """,
+            (threshold,),
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -756,7 +880,6 @@ def render_home() -> None:
         show_html(HERO_VISUAL.replace("__DATA__", data), height=600)
 
     st.markdown(FEATURES, unsafe_allow_html=True)
-    st.caption("Versão do layout: 22/12/2026, textos em preto")
 
 
 def render_cadastro() -> None:
@@ -927,13 +1050,54 @@ def render_consulta() -> None:
 
     st.header("Dashboard da Coleção")
 
+    flash = st.session_state.pop("flash", None)
+    if flash:
+        kind, text = flash
+        (st.warning if kind == "warning" else st.success)(text)
+
     total_count, total_spent = get_totals()
-    k1, k2 = st.columns(2)
+    market = get_market_totals()
+
+    k1, k2, k3 = st.columns(3)
     k1.metric("Total de discos", total_count)
-    k2.metric(
-        "Valor total investido",
-        f"R$ {total_spent:,.2f}".replace(",", "X").replace(".", ",").replace("X", "."),
-    )
+    k2.metric("Valor total investido", brl(total_spent))
+    if market["n"]:
+        diff = market["market_total"] - market["paid_with_market"]
+        sign = "+" if diff >= 0 else "-"
+        k3.metric(
+            "Valor de mercado (menor preço)",
+            brl(market["market_total"]),
+            delta=f"{sign} {brl(abs(diff))} sobre o valor pago",
+            delta_color="normal",
+        )
+        st.caption(
+            f"Referência: menor preço anunciado no Discogs para {market['n']} de {total_count} discos. "
+            f"Valor pago nesses discos: {brl(market['paid_with_market'])}."
+        )
+    else:
+        k3.metric("Valor de mercado (menor preço)", "—")
+        st.caption("Consulte o preço de referência dos discos para preencher este indicador.")
+
+    if st.button("Atualizar preços do Discogs da coleção"):
+        pending = stale_market_records()
+        if not pending:
+            st.session_state.flash = ("success", "Todos os preços de referência estão atualizados.")
+            st.rerun()
+        message = ""
+        progress = st.progress(0.0, text="Consultando o Discogs...")
+        for i, item in enumerate(pending, start=1):
+            message = refresh_market_price(
+                item["id"], item["artist"], item["title"], item["discogs_release_id"]
+            )
+            progress.progress(i / len(pending), text=f"{i} de {len(pending)} discos")
+            if message:
+                break
+            time.sleep(0.5)
+        if message:
+            st.session_state.flash = ("warning", message)
+        else:
+            st.session_state.flash = ("success", f"Preços atualizados para {len(pending)} discos.")
+        st.rerun()
 
     st.divider()
     search = st.text_input("Buscar por artista, álbum, selo ou catálogo")
@@ -981,7 +1145,36 @@ def render_consulta() -> None:
         st.markdown(f"**Selo:** {rec.get('label') or '—'}")
         st.markdown(f"**Ano:** {rec.get('year') or '—'}")
         st.markdown(f"**Catálogo:** {rec.get('catalog_number') or '—'}")
-        st.markdown(f"**Valor pago:** R$ {float(rec.get('price_paid') or 0.0):,.2f}")
+        st.markdown(f"**Valor pago:** {brl(rec.get('price_paid'))}")
+
+        st.markdown("**Preço de referência (Discogs)**")
+        if rec.get("market_updated_at"):
+            if rec.get("discogs_release_id") is None:
+                st.caption("Disco não localizado no Discogs na última consulta.")
+            elif rec.get("market_low") is None:
+                st.caption("Sem cópias à venda no Discogs na última consulta.")
+            else:
+                st.markdown(
+                    f"**Menor preço anunciado:** {brl(rec.get('market_low'))}  \n"
+                    f"Cópias à venda: {rec.get('market_for_sale') or 0}"
+                )
+            st.caption(f"Consultado em {rec['market_updated_at']}")
+            if rec.get("discogs_release_id"):
+                st.link_button(
+                    "Conferir este disco no Discogs",
+                    f"https://www.discogs.com/release/{rec['discogs_release_id']}",
+                )
+        else:
+            st.caption("Preço de referência ainda não consultado.")
+
+        label = "Atualizar preço no Discogs" if rec.get("market_updated_at") else "Consultar preço no Discogs"
+        if st.button(label, key=f"mkt_{rec['id']}"):
+            with st.spinner("Consultando o Discogs..."):
+                message = refresh_market_price(
+                    rec["id"], rec["artist"], rec["title"], rec.get("discogs_release_id")
+                )
+            st.session_state.flash = ("warning", message) if message else ("success", "Preço de referência atualizado.")
+            st.rerun()
 
     with col_tracks:
         st.subheader("Faixas do álbum")
