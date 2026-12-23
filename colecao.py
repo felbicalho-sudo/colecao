@@ -69,14 +69,25 @@ def init_db() -> None:
         columns = [row["name"] for row in conn.execute("PRAGMA table_info(records)")]
         if "youtube_url" not in columns:
             conn.execute("ALTER TABLE records ADD COLUMN youtube_url TEXT DEFAULT ''")
-        for name, ddl in (
+        new_columns = (
             ("market_low", "REAL"),
             ("market_for_sale", "INTEGER DEFAULT 0"),
             ("market_updated_at", "TEXT"),
             ("discogs_release_id", "INTEGER"),
-        ):
-            if name not in columns:
-                conn.execute(f"ALTER TABLE records ADD COLUMN {name} {ddl}")
+            ("market_orig_value", "REAL"),
+            ("market_orig_currency", "TEXT"),
+            ("market_fx", "REAL"),
+        )
+        if "market_fx" not in columns:
+            # Primeira vez com conversão de moeda: força nova consulta de todos os discos.
+            for name, ddl in new_columns:
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE records ADD COLUMN {name} {ddl}")
+            conn.execute("UPDATE records SET market_updated_at = NULL")
+        else:
+            for name, ddl in new_columns:
+                if name not in columns:
+                    conn.execute(f"ALTER TABLE records ADD COLUMN {name} {ddl}")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_norm_key ON records (normalized_key)"
         )
@@ -311,6 +322,18 @@ def find_discogs_release_id(artist: str, title: str) -> int | None:
     return None
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def usd_brl_rate() -> float:
+    # Cotação pública do dólar em reais, atualizada a cada hora.
+    resp = requests.get("https://economia.awesomeapi.com.br/json/last/USD-BRL", timeout=8)
+    resp.raise_for_status()
+    return float(resp.json()["USDBRL"]["bid"])
+
+
+def usd(value: float | None) -> str:
+    return f"US$ {float(value or 0.0):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
 def fetch_discogs_market(release_id: int) -> dict[str, Any]:
     data = get_json(
         f"https://api.discogs.com/marketplace/stats/{release_id}",
@@ -318,12 +341,26 @@ def fetch_discogs_market(release_id: int) -> dict[str, Any]:
         params={"curr_abbr": "BRL"},
     )
     price = data.get("lowest_price") or {}
-    currency = price.get("currency")
-    low = price.get("value") if currency in (None, "BRL") else None
-    return {
-        "low": float(low) if low is not None else None,
+    value = price.get("value")
+    currency = (price.get("currency") or "BRL").upper()
+    result: dict[str, Any] = {
+        "low": None,
         "for_sale": int(data.get("num_for_sale") or 0),
+        "orig_value": float(value) if value is not None else None,
+        "orig_currency": currency,
+        "fx": None,
     }
+    if value is None:
+        return result
+    if currency == "BRL":
+        result["low"] = round(float(value), 2)
+    elif currency == "USD":
+        rate = usd_brl_rate()
+        result["fx"] = rate
+        result["low"] = round(float(value) * rate, 2)
+    else:
+        raise ValueError(f"Moeda não suportada: {currency}")
+    return result
 
 
 def refresh_market_price(
@@ -333,13 +370,18 @@ def refresh_market_price(
     try:
         if not release_id:
             release_id = find_discogs_release_id(artist, title)
-        market = fetch_discogs_market(release_id) if release_id else {"low": None, "for_sale": 0}
+        market = (
+            fetch_discogs_market(release_id)
+            if release_id
+            else {"low": None, "for_sale": 0, "orig_value": None, "orig_currency": None, "fx": None}
+        )
     except requests.HTTPError as exc:
         status = exc.response.status_code if exc.response is not None else None
         if status == 429:
             return "O limite de consultas do Discogs foi atingido. Aguarde um minuto e tente de novo."
         if status == 404:
-            release_id, market = None, {"low": None, "for_sale": 0}
+            release_id = None
+            market = {"low": None, "for_sale": 0, "orig_value": None, "orig_currency": None, "fx": None}
         else:
             return "Não foi possível consultar o Discogs agora. Tente novamente em alguns minutos."
     except (requests.RequestException, KeyError, ValueError, TypeError):
@@ -349,10 +391,20 @@ def refresh_market_price(
         conn.execute(
             """
             UPDATE records
-            SET market_low = ?, market_for_sale = ?, discogs_release_id = ?, market_updated_at = ?
+            SET market_low = ?, market_for_sale = ?, discogs_release_id = ?, market_updated_at = ?,
+                market_orig_value = ?, market_orig_currency = ?, market_fx = ?
             WHERE id = ?
             """,
-            (market["low"], market["for_sale"], release_id, now_br(), record_id),
+            (
+                market["low"],
+                market["for_sale"],
+                release_id,
+                now_br(),
+                market["orig_value"],
+                market["orig_currency"],
+                market["fx"],
+                record_id,
+            ),
         )
     return ""
 
@@ -1155,10 +1207,13 @@ def render_consulta() -> None:
             elif rec.get("market_low") is None:
                 st.caption("Sem cópias à venda no Discogs na última consulta.")
             else:
-                st.markdown(
-                    f"**Menor preço anunciado:** {brl(rec.get('market_low'))}  \n"
-                    f"Cópias à venda: {rec.get('market_for_sale') or 0}"
-                )
+                st.metric("Menor preço anunciado no Discogs", brl(rec.get("market_low")))
+                if rec.get("market_orig_currency") == "USD" and rec.get("market_fx"):
+                    st.caption(
+                        f"Anúncio original em {usd(rec.get('market_orig_value'))}, convertido "
+                        f"pelo câmbio de {brl(rec['market_fx'])} por dólar."
+                    )
+                st.write(f"Cópias à venda: {rec.get('market_for_sale') or 0}")
             st.caption(f"Consultado em {rec['market_updated_at']}")
             if rec.get("discogs_release_id"):
                 st.link_button(
